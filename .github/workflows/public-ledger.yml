@@ -25,19 +25,19 @@ jobs:
       PYTHONPATH: ${{ github.workspace }}/public-ledger
     steps:
       - name: Checkout production source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           persist-credentials: false
 
       - name: Checkout easyMoney publish target
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: ok1991/easyMoney
           ref: main
           path: deploy/easyMoney
           ssh-key: ${{ secrets.EASYMONEY_DEPLOY_KEY }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
