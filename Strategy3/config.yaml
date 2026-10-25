@@ -1,0 +1,118 @@
+# Strategy3执行端：主策略 + 2号补位 + 601988兜底策略。
+# 本文件独立运行；不读取、不修改 locked_daily 和 Strategy2。
+# 优先级：主策略 -> 2号补位 -> 601988兜底；全部使用前一日收盘信号、下一交易日开盘成交。
+
+# universe 只包含13只行业ETF。
+# 601988不加入universe，不参与主策略/2号排名、横截面波动中位数或任何共同计算。
+
+universe:
+  codes:
+    - code: "159206"
+      name: "卫星"
+    - code: "159259"
+      name: "成长"
+    - code: "159326"
+      name: "电网设备"
+    - code: "159667"
+      name: "工业母机"
+    - code: "159755"
+      name: "电池"
+    - code: "159869"
+      name: "游戏"
+    - code: "513120"
+      name: "港股创新药"
+    - code: "515790"
+      name: "光伏"
+    - code: "515880"
+      name: "通信"
+    - code: "516150"
+      name: "稀土"
+    - code: "562950"
+      name: "消费电子"
+    - code: "588170"
+      name: "科创半导体"
+    - code: "513090"
+      name: "香港证券"
+
+data:
+  history_source: tencent
+  start_date: "20150101"
+  cache_dir: data
+
+costs:
+  initial_capital: 10000
+  child_initial_capital: 5000
+  lot_size: 100
+  commission_pct: 0.00015
+  min_commission: 0.0
+  slippage_pct: 0.0
+
+window:
+  start: "2022-01-01"
+  lock_end: "2026-09-18"
+
+overlay:
+  locked_daily_weight: 0.5
+  strategy2_weight: 0.5
+  rebalance: daily
+
+# overlay为旧版组合层配置；当前执行端为单一账户满仓模式。
+# 主策略目标优先；仅当主策略空仓时，2号v2满仓补位。
+
+locked_daily:
+  min_history: 120
+  min_amount: 0
+  amount_window: 20
+  trend_fast: 60
+  trend_slow: 120
+  ma_exit: 20
+  ma_exit_buffer: 0.005
+  persist_days: 3
+  max_stretch: 0.3
+  target_vol: 10.0
+  breadth_denom: 1
+  rebalance_days: 20
+  until_other: true
+  ban_stretch_skip: true
+  cash_stretch_skip: true
+  allow_add: false
+  allow_trim: false
+  vol_cap: 0.45
+  vol_scale: 0.0
+  entry_stretch: 0.25
+  entry_gap: 0.04
+
+strategy2:
+  history_days: 120
+  trend_ma: 60
+  exit_ma: 20
+  momentum_days: 180
+  prior_high_days: 20
+  top_k: 3
+  pullback_min: 0.08
+  profit_trailing_exit: true
+  profit_trail_arm: 0.08
+  profit_trail_giveback: 0.06
+  rebuy_block_days: 1
+  secondary_entry: true
+  secondary_wash_lookback_days: 10
+  secondary_confirm_days: 2
+  secondary_stretch_cap: 0.03
+  secondary_fast_ma: 5
+
+third_choice:
+  code: "601988"
+  name: "中国银行"
+  ma_exit: 20
+  ma_exit_buffer: 0.005
+  trend_fast: 60
+  trend_slow: 120
+  # 用户正式选择：601988只按优先级让位，自身不设退出。
+  profit_trailing_exit: false
+  factor_replacement: "无自体退出"
+  consecutive_break_days: 2
+  entry_ma20_stretch_max: 0.05
+
+# 601988兜底策略：只做独立状态源，不改变13只ETF候选计算。
+# 买入：主策略和2号均无目标，且前一收盘站上20/60/120日均线、较前一日上涨、相对MA20拉伸不超过5%。
+# 卖出：只在主策略或2号出现目标时立即让位；601988自身不设退出。

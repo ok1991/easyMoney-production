@@ -1,0 +1,72 @@
+{
+  "id": "strategy3_third_choice_601988_v1",
+  "status": "registered_before_evaluation",
+  "live": false,
+  "registered_at": "2026-10-15T00:00:00+08:00",
+  "purpose": "在主策略和2号补位都空仓时，用601988中国银行作为第三选择填补真空期；前两者一旦出现合格目标，先卖出601988再按原优先级买入。",
+  "window": {
+    "start": "2022-01-04",
+    "end": "2026-10-12"
+  },
+  "third_choice": {
+    "code": "601988",
+    "name": "中国银行",
+    "rank": 3,
+    "universe": [
+      "locked_daily主策略",
+      "2号v2补位",
+      "601988单独第三选择"
+    ],
+    "buy": [
+      "收盘 >= 20日均线",
+      "收盘 >= 60日均线",
+      "收盘 >= 120日均线",
+    "收盘较前一日上涨",
+    "收盘 <= 20日均线 * (1 + 5%)"
+    ],
+    "sell": [
+      "主策略出现合格目标",
+      "2号补位出现合格目标",
+      "任一优先目标要求换仓时，先卖出601988再买入该目标"
+    ],
+    "position_size": "单一账户满仓，沿用100股整手和现有费用",
+    "signal_execution": "前一日收盘信号、下一交易日开盘成交",
+    "does_not_enter_ranking": true,
+    "does_not_change_primary_or_strategy2_rules": true,
+    "self_exit": "none",
+    "no_self_exit_decision": "用户明确选择把旧缺陷路径显式登记为正式方案；601988仅作为现金替代，等待优先级目标回归"
+  },
+  "data": {
+    "source": "Tencent daily adjusted prices",
+    "cache": "data/601988_daily.parquet",
+    "required_range": "2022-01-04/2026-10-12",
+    "must_be_complete": true
+  },
+  "evaluation": {
+    "same_window": true,
+    "baseline": "strategy3_locked20_fallback_v2 without third choice",
+    "report": [
+      "end_equity",
+      "annual_return",
+      "annual_vol",
+      "sharpe",
+      "max_drawdown",
+      "fills",
+      "601988 round trips with dates and prices",
+      "third-choice active days",
+      "priority reclaim days"
+    ],
+    "gates": [
+      "601988只在主策略和2号补位均无目标时持有",
+      "主策略或2号补位目标出现时，同一次换仓先卖601988",
+      "与基线相比，非601988交易必须逐笔一致",
+      "601988行情缺失或不足120日预热时必须显式失败"
+    ],
+    "decision_after_execution": "用户后续根据真空期表现决定保留或移除；不得因回测结果反向调整第三选择参数。"
+  },
+  "notes": [
+    "不改locked_daily、Strategy2、主策略股票池和2号股票池。",
+    "601988不进入主策略或2号排名，不改变两者的候选表。",
+    "执行端仍保持live=false，只生成研究指令。"
+  ]
+}

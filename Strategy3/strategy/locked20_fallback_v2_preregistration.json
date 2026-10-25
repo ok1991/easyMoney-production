@@ -1,0 +1,106 @@
+{
+  "id": "strategy3_locked20_fallback_v2",
+  "status": "execution_only",
+  "live": false,
+  "registered_at": "2026-10-14T14:35:00+08:00",
+  "purpose": "接入用户指定的locked_daily20日主策略 + 2号v2空仓补位执行结构，并统一MA20边界语义。",
+  "window": {
+    "start": "2022-01-01",
+    "end": "2026-09-18"
+  },
+  "baseline": {
+    "name": "current_two_sleeves",
+    "sharpe": 1.970437,
+    "max_drawdown": -0.100693,
+    "end_equity": 49238.61792
+  },
+  "source": {
+    "config": "config.yaml",
+    "entrypoint": "run.py",
+    "database": "state/strategy3.sqlite",
+    "report": "index.html"
+  },
+  "config_fingerprint": "0c205cfbaeccbd46",
+  "universe": [
+    "159206",
+    "159259",
+    "159326",
+    "159667",
+    "159755",
+    "159869",
+    "513120",
+    "515790",
+    "515880",
+    "516150",
+    "562950",
+    "588170",
+    "513090"
+  ],
+  "rules": {
+    "position_size": "single account, 100% of available equity",
+    "primary": "locked_daily",
+    "fallback": "strategy2_v2",
+    "primary_schedule": "locked_daily original 20-session rebalance schedule",
+    "ma20_boundary": {
+      "above_or_equal": "close >= MA20",
+      "break": "close < MA20",
+      "break_with_buffer": "close < MA20 * (1 - 0.005)",
+      "equality": "counts as above, not as break"
+    },
+    "primary_exit": "close below the 0.5% buffered MA20 threshold queues next-open sell",
+    "primary_rebalance": "on scheduled session, use prior-close locked_daily target; sell/switch/buy at next open",
+    "fallback_open": "only when primary has no position and no primary target on the current scheduled session; use prior-close strategy2 target",
+    "fallback_close": "when fallback target disappears, or primary scheduled target appears; sell fallback at next open before buying primary",
+    "third_choice": "601988 is the execution-layer fallback strategy and is only evaluated when primary and strategy2_v2 have no target; it never enters their rankings",
+    "third_choice_entry_filter": "the selected 601988 close is at most 5% above its 20-day MA; this only tightens entry and does not add a self exit",
+    "third_choice_close": "sell the 601988 fallback strategy only when primary or strategy2_v2 target appears; the user-selected no-self-exit rule is explicit",
+    "no_parallel_positions": true,
+    "costs": {
+      "commission_pct": 0.00015,
+      "lot_size": 100
+    }
+  },
+  "evaluation": {
+    "result": "user_selected_for_execution",
+    "history_note": "v1按原规则被拒绝；v2因MA20边界变更后重新回测，用户明确选择接入执行端。",
+    "metrics": {
+      "end_equity": 93269.64058,
+      "annual_return": 0.6290961217887812,
+      "sharpe": 1.974576195421248,
+      "max_drawdown": -0.14232032659226823,
+      "fills": 42,
+      "window_end": "2026-09-18"
+    },
+    "gates": {
+      "sharpe_min": 2.0,
+      "max_drawdown_min": -0.12,
+      "historical_v2_status": "below_sharpe_gate_and_beyond_drawdown_gate",
+      "historical_v1_status": "rejected"
+    },
+    "evaluated_at": "2026-10-14T14:50:00+08:00"
+  },
+  "gates": {
+    "sharpe_min": 2.0,
+    "max_drawdown_min": -0.12,
+    "must_match_v1_trade_flow_when_no_boundary_day_is_hit": true
+  },
+  "metrics": [
+    "end_equity",
+    "annual_return",
+    "annual_vol",
+    "sharpe",
+    "max_drawdown",
+    "calmar",
+    "primary_entries",
+    "fallback_entries",
+    "fallback_exits",
+    "boundary_trade_changes"
+  ],
+  "notes": [
+    "v1已因夏普和最大回撤门槛被拒绝，本文件不修改v1历史结果。",
+    "v2唯一规则变更是把MA20相等日从跌破改为站上；这不是对v1结果的参数回改，而是新版本边界定义。",
+    "用户明确要求接入执行端；历史门槛仍必须如实记录，不能因接入而改为通过。",
+    "样本内回测，不是实盘资格。",
+    "接入执行端是用户明确决策；历史门槛失败仍按原记录保留。"
+  ]
+}

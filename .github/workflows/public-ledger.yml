@@ -1,0 +1,126 @@
+name: public-ledger-production
+
+on:
+  schedule:
+    - cron: "30 8 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      no_refresh:
+        description: "使用已有缓存，只复算"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-ledger-production-publish
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONPATH: ${{ github.workspace }}/public-ledger
+    steps:
+      - name: Checkout production source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout easyMoney publish target
+        uses: actions/checkout@v4
+        with:
+          repository: ok1991/easyMoney
+          ref: main
+          path: deploy/easyMoney
+          ssh-key: ${{ secrets.EASYMONEY_DEPLOY_KEY }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install
+        run: python -m pip install -r requirements.txt
+
+      - name: Test production code
+        run: |
+          python -m unittest discover -s tests -v
+          python -m compileall -q Strategy3 public-ledger tests
+
+      - name: Refresh market data (scheduled)
+        if: ${{ github.event_name == 'schedule' }}
+        run: python run.py
+        working-directory: Strategy3
+
+      - name: Refresh market data (manual)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.no_refresh != true }}
+        run: python run.py
+        working-directory: Strategy3
+
+      - name: Recalculate from cache (manual)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.no_refresh == true }}
+        run: python run.py --no-refresh
+        working-directory: Strategy3
+
+      - name: Build forward-only public snapshot
+        run: python -m public_ledger.strategy_snapshot
+        working-directory: public-ledger
+
+      - name: Validate publish payload
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          from public_ledger.launch import LAUNCH_DATE, validate_forward_only_snapshot
+          from public_ledger.public_contract import assert_public_contract
+          from public_ledger.snapshot_store import read_snapshots
+
+          path = Path("public-ledger/state/public-snapshots.jsonl")
+          rows = read_snapshots(path)
+          if not rows:
+              raise RuntimeError("公开快照为空")
+          for index, row in enumerate(rows, start=1):
+              assert_public_contract(row, context=f"公开快照第 {index} 行")
+              validate_forward_only_snapshot(row, LAUNCH_DATE)
+          print(f"validated {len(rows)} public snapshot rows")
+          PY
+
+      - name: Stage and validate public snapshot
+        working-directory: deploy/easyMoney
+        run: |
+          set -euo pipefail
+          cp "$GITHUB_WORKSPACE/public-ledger/state/public-snapshots.jsonl" \
+            state/public-snapshots.jsonl
+          python scripts/build_public_site.py
+          python -m unittest discover -s tests -v
+          node --check static/app.js
+          changed="$(git status --porcelain --untracked-files=no)"
+          if [ -n "$changed" ] && [ "$changed" != " M state/public-snapshots.jsonl" ]; then
+            echo "发布仓库出现非公开快照改动：" >&2
+            printf '%s\n' "$changed" >&2
+            exit 1
+          fi
+
+      - name: Publish public snapshot only
+        working-directory: deploy/easyMoney
+        run: |
+          set -euo pipefail
+          git add -- state/public-snapshots.jsonl
+          if git diff --cached --quiet; then
+            echo "公开快照无变化，跳过提交。"
+            exit 0
+          fi
+          published="$(git diff --cached --name-only)"
+          if [ "$published" != "state/public-snapshots.jsonl" ]; then
+            echo "提交范围超出公开快照：" >&2
+            printf '%s\n' "$published" >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "update public ledger snapshot"
+          git push origin HEAD:main
