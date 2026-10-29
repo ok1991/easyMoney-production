@@ -404,8 +404,9 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
     for point in series:
         peak = max(peak, point["total_equity"])
         point["drawdown"] = round(point["total_equity"] / peak - 1.0, 6)
+    # 公开持仓和市值必须使用与成交回放相同的 raw 收盘价；qfq 仅用于信号计算。
     positions = _position_rows(
-        equity.attrs["positions_end"], close, asof, names, trades
+        equity.attrs["positions_end"], raw_ohlc["close"], asof, names, trades
     )
     market_value = sum(row["market_value"] for row in positions)
     cash = float(equity.attrs["cash_end"]) + float(equity.attrs.get("receivables_end", 0.0))
