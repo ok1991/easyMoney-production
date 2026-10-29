@@ -133,19 +133,35 @@ def validate(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def update_history(symbol: str, source: str = "tencent", cache_dir: str | Path | None = None, *, start_date: str = "20050101") -> Path:
+def update_history(
+    symbol: str,
+    source: str = "tencent",
+    cache_dir: str | Path | None = None,
+    *,
+    start_date: str = "20050101",
+    adjustment: str = "qfq",
+) -> Path:
     cache_dir = Path(cache_dir) if cache_dir else ROOT / "data"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     raw_symbol = symbol.strip()
     symbol = normalize_symbol(symbol)
-    store_path = cache_dir / f"{raw_symbol}_daily.parquet"
+    if adjustment not in {"qfq", "none"}:
+        raise ValueError("adjustment 只允许 qfq/none")
+    if source == "sina" and adjustment == "none":
+        raise ValueError("新浪备用源不提供原始价格，不能生成raw执行缓存")
+    suffix = "" if adjustment == "qfq" else "_raw"
+    store_path = cache_dir / f"{raw_symbol}_daily{suffix}.parquet"
 
     today_str = shanghai_today().strftime("%Y%m%d")
     if source not in {"tencent", "sina"}:
         raise ValueError("source 只允许 tencent/sina")
     # 前复权会重写历史价格，不能把不同分红时点的复权切片拼接成一条假净值。
-    new = fetch_sina(symbol) if source == "sina" else fetch_tencent(symbol, start_date, today_str)
+    new = (
+        fetch_sina(symbol)
+        if source == "sina"
+        else fetch_tencent(symbol, start_date, today_str, adjustment=adjustment)
+    )
     new = validate(new)
     if new.empty:
         raise RuntimeError(f"{symbol} 没有返回历史数据，旧缓存保持不变")

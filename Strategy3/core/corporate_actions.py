@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -26,6 +29,106 @@ class CorporateAction:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def _action_from_dict(value: Any, index: int) -> CorporateAction:
+    if not isinstance(value, dict):
+        raise ValueError(f"公司行动第 {index} 项必须是对象")
+    required = {
+        "action_id", "code", "kind", "record_date", "effective_date",
+        "known_date", "source_ids",
+    }
+    missing = sorted(required - value.keys())
+    if missing:
+        raise ValueError(f"公司行动第 {index} 项缺少字段: {missing}")
+    source_ids = value["source_ids"]
+    if isinstance(source_ids, list):
+        source_ids = tuple(source_ids)
+    elif isinstance(source_ids, tuple):
+        source_ids = tuple(source_ids)
+    else:
+        raise ValueError(f"公司行动第 {index} 项 source_ids 必须是数组")
+    try:
+        return CorporateAction(
+            action_id=str(value["action_id"]),
+            code=str(value["code"]),
+            kind=str(value["kind"]),
+            record_date=str(value["record_date"]),
+            effective_date=str(value["effective_date"]),
+            known_date=str(value["known_date"]),
+            source_ids=source_ids,
+            cash_per_share=str(value.get("cash_per_share", "0")),
+            multiplier=value.get("multiplier", 1),
+            payment_date=(
+                None if value.get("payment_date") is None
+                else str(value["payment_date"])
+            ),
+            suspended_dates=tuple(str(item) for item in value.get("suspended_dates", ())),
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"公司行动第 {index} 项字段类型无效") from exc
+
+
+def load_corporate_actions(
+    path: str | Path,
+    codes: list[str],
+) -> tuple[CorporateAction, ...]:
+    """Load the reviewed, repository-local action ledger and validate it."""
+    target = Path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f"缺少公司行动台账: {target}")
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"公司行动台账不是有效 JSON: {target}") from exc
+    if not isinstance(payload, list):
+        raise ValueError("公司行动台账根节点必须是数组")
+    actions = tuple(_action_from_dict(item, index) for index, item in enumerate(payload, start=1))
+    return validate_actions(actions, codes)
+
+
+def detect_adjustment_candidates(
+    qfq_close: pd.DataFrame,
+    raw_close: pd.DataFrame,
+    *,
+    minimum_change: float = 0.05,
+) -> list[dict[str, Any]]:
+    """Report raw/qfq factor jumps for manual review; never infer an action."""
+    if not 0 < minimum_change < 1:
+        raise ValueError("minimum_change 必须在 (0, 1) 内")
+    if qfq_close.index.has_duplicates or raw_close.index.has_duplicates:
+        raise ValueError("候选检测行情日期不得重复")
+    codes = [code for code in qfq_close.columns if code in raw_close.columns]
+    candidates: list[dict[str, Any]] = []
+    for code in codes:
+        frame = pd.DataFrame({"qfq": qfq_close[code], "raw": raw_close[code]}).dropna().sort_index()
+        frame = frame[(frame["qfq"] > 0) & (frame["raw"] > 0)]
+        if len(frame) < 2:
+            continue
+        factor = frame["qfq"] / frame["raw"]
+        ratio = factor / factor.shift(1)
+        for timestamp, value in ratio.dropna().items():
+            change = abs(float(value) - 1.0)
+            if change < minimum_change:
+                continue
+            inverse = 1.0 / float(value)
+            implied = float(value) if value >= 1 else inverse
+            nearest_integer = int(round(implied)) if implied >= 1.5 else None
+            candidates.append({
+                "code": str(code),
+                "date": str(pd.Timestamp(timestamp).date()),
+                "factor_before": round(float(factor.shift(1).loc[timestamp]), 8),
+                "factor_after": round(float(factor.loc[timestamp]), 8),
+                "factor_ratio": round(float(value), 8),
+                "implied_ratio": round(implied, 8),
+                "nearest_integer_ratio": nearest_integer,
+                "raw_before": float(frame.loc[:timestamp].iloc[-2]["raw"]),
+                "raw_after": float(frame.loc[timestamp, "raw"]),
+                "qfq_before": float(frame.loc[:timestamp].iloc[-2]["qfq"]),
+                "qfq_after": float(frame.loc[timestamp, "qfq"]),
+                "status": "unconfirmed",
+            })
+    return sorted(candidates, key=lambda item: (item["date"], item["code"]))
 
 
 def validate_actions(actions: tuple[CorporateAction, ...] | list[CorporateAction], codes: list[str]) -> tuple[CorporateAction, ...]:

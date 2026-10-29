@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import copy
 import sys
 import tempfile
 import unittest
@@ -19,6 +20,7 @@ from public_ledger.launch import (  # noqa: E402
 )
 from public_ledger.strategy_snapshot import write_snapshot  # noqa: E402
 from public_ledger.snapshot_store import read_snapshots  # noqa: E402
+from public_ledger.snapshot_history import append_snapshot  # noqa: E402
 
 
 class SnapshotContractTest(unittest.TestCase):
@@ -42,39 +44,118 @@ class SnapshotContractTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "早于上线日期"):
             validate_forward_only_snapshot(snapshot, LAUNCH_DATE)
 
-    def test_snapshot_writer_removes_unmarked_and_prelaunch_rows(self) -> None:
-        latest = bootstrap_snapshot()
-        latest["account"]["as_of"] = "2026-10-26"
-        latest["valuation"]["date"] = "2026-10-26"
-        old = bootstrap_snapshot()
-        old["account"]["as_of"] = "2026-10-24"
-        same_day = bootstrap_snapshot()
+    @staticmethod
+    def _day(day: str) -> dict:
+        row = bootstrap_snapshot()
+        row["account"]["as_of"] = row["valuation"]["date"] = day
+        if day > LAUNCH_DATE:
+            row["performance"]["period_end"] = day
+            row["performance"]["series"].append(
+                {"date": day, "total_equity": 10000, "drawdown": 0, "benchmark_equity": 10000}
+            )
+        return row
 
+    def test_consecutive_daily_writes_and_same_day_retry_preserve_history(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp) / "public-snapshots.jsonl"
-            target.write_text(
-                "\n".join(
-                    json.dumps(row, ensure_ascii=False)
-                    for row in (
-                        old,
-                        {"account": {"as_of": "2026-10-24"}},
-                        same_day,
-                    )
+            history = [bootstrap_snapshot()]
+            target.write_text(json.dumps(history[0]) + "\n", encoding="utf-8")
+            for day in ("2026-10-26", "2026-10-27"):
+                row = copy.deepcopy(history[-1])
+                row["account"]["as_of"] = row["valuation"]["date"] = day
+                row["performance"]["period_end"] = day
+                row["performance"]["series"].append(
+                    {"date": day, "total_equity": 10000, "drawdown": 0, "benchmark_equity": 10000}
                 )
-                + "\n",
-                encoding="utf-8",
-            )
-            with patch(
-                "public_ledger.strategy_snapshot.build_snapshot",
-                return_value=latest,
-            ):
-                write_snapshot(target, launch_date=LAUNCH_DATE)
+                with patch("public_ledger.strategy_snapshot.build_snapshot", return_value=row):
+                    write_snapshot(target)
+                    before_retry = target.read_bytes()
+                    write_snapshot(target)
+                    self.assertEqual(target.read_bytes(), before_retry)
+                history.append(row)
+                self.assertEqual(read_snapshots(target), history)
+            self.assertEqual([row["account"]["as_of"] for row in read_snapshots(target)], [LAUNCH_DATE, "2026-10-26", "2026-10-27"])
 
-            rows = read_snapshots(target)
-            self.assertEqual(
-                [row["account"]["as_of"] for row in rows],
-                ["2026-10-25", "2026-10-26"],
+    def test_published_history_wins_over_daily_production_bootstrap(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = root / "production.jsonl"
+            target.write_text(json.dumps(bootstrap_snapshot()) + "\n", encoding="utf-8")
+            history = root / "published.jsonl"
+            rows = [bootstrap_snapshot(), self._day("2026-10-26")]
+            history.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            latest = copy.deepcopy(rows[-1])
+            latest["account"]["as_of"] = latest["valuation"]["date"] = "2026-10-27"
+            latest["performance"]["period_end"] = "2026-10-27"
+            latest["performance"]["series"].append(
+                {"date": "2026-10-27", "total_equity": 10000, "drawdown": 0, "benchmark_equity": 10000}
             )
+            before_history = history.read_bytes()
+            with patch("public_ledger.strategy_snapshot.build_snapshot", return_value=latest):
+                write_snapshot(target, history_path=history)
+            self.assertEqual(read_snapshots(target), [*rows, latest])
+            self.assertEqual(history.read_bytes(), before_history)
+
+    def test_missing_published_history_does_not_reset_or_write_output(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with self.assertRaisesRegex(FileNotFoundError, "拒绝退回"):
+                write_snapshot(root / "output.jsonl", history_path=root / "missing.jsonl")
+            self.assertFalse((root / "output.jsonl").exists())
+
+    def test_empty_published_history_is_rejected_before_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            history = root / "empty.jsonl"
+            history.write_text("", encoding="utf-8")
+            with patch("public_ledger.strategy_snapshot.build_snapshot") as build:
+                with self.assertRaisesRegex(RuntimeError, "尚未生成"):
+                    write_snapshot(root / "output.jsonl", history_path=history)
+                build.assert_not_called()
+            self.assertFalse((root / "output.jsonl").exists())
+
+    def test_invalid_history_same_day_correction_and_backdate_do_not_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "history.jsonl"
+            current = self._day("2026-10-26")
+            target.write_text(json.dumps(current) + "\n", encoding="utf-8")
+            before = target.read_bytes()
+            changed = copy.deepcopy(current)
+            changed["next_instruction"] = {"action": "HOLD"}
+            for candidate, message in ((changed, "同日快照"), (bootstrap_snapshot(), "早于已发布")):
+                with self.subTest(message=message), patch("public_ledger.strategy_snapshot.build_snapshot", return_value=candidate):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        write_snapshot(target)
+                self.assertEqual(target.read_bytes(), before)
+            invalid = bootstrap_snapshot()
+            invalid.pop("account")
+            target.write_text(json.dumps(invalid) + "\n", encoding="utf-8")
+            before = target.read_bytes()
+            with patch("public_ledger.strategy_snapshot.build_snapshot", return_value=current):
+                with self.assertRaisesRegex(RuntimeError, "账户信息"):
+                    write_snapshot(target)
+            self.assertEqual(target.read_bytes(), before)
+
+    def test_atomic_install_failure_keeps_history_and_removes_temp(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "history.jsonl"
+            target.write_text(json.dumps(bootstrap_snapshot()) + "\n", encoding="utf-8")
+            before = target.read_bytes()
+            with patch("public_ledger.strategy_snapshot.build_snapshot", return_value=self._day("2026-10-26")), patch("pathlib.Path.replace", side_effect=OSError("install failed")):
+                with self.assertRaisesRegex(OSError, "install failed"):
+                    write_snapshot(target)
+            self.assertEqual(target.read_bytes(), before)
+            self.assertFalse(target.with_suffix(".tmp").exists())
+
+    def test_first_snapshot_can_initialize_empty_history(self) -> None:
+        self.assertEqual(append_snapshot([], bootstrap_snapshot()), [bootstrap_snapshot()])
+
+    def test_command_line_passes_explicit_history(self) -> None:
+        from public_ledger.strategy_snapshot import main
+
+        with patch("public_ledger.strategy_snapshot.write_snapshot", return_value=Path("output.jsonl")) as writer:
+            main(["--history", "published.jsonl"])
+        writer.assert_called_once_with(history_path=Path("published.jsonl"))
 
     def test_strategy_binding_and_launch_capital_are_explicit(self) -> None:
         from config import load_config, validate_locked20_fallback_binding

@@ -66,8 +66,22 @@ jobs:
         run: python run.py --no-refresh
         working-directory: Strategy3
 
+      - name: Detect raw/qfq adjustment candidates
+        run: python detect_actions.py
+        working-directory: Strategy3
+
+      - name: Upload adjustment candidates for manual review
+        uses: actions/upload-artifact@v4
+        with:
+          name: corporate-action-candidates-${{ github.run_id }}
+          path: Strategy3/state/corporate-action-candidates.json
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Build forward-only public snapshot
-        run: python -m public_ledger.strategy_snapshot
+        run: >-
+          python -m public_ledger.strategy_snapshot
+          --history ../deploy/easyMoney/state/public-snapshots.jsonl
         working-directory: public-ledger
 
       - name: Validate publish payload
@@ -75,17 +89,12 @@ jobs:
           python - <<'PY'
           from pathlib import Path
 
-          from public_ledger.launch import LAUNCH_DATE, validate_forward_only_snapshot
-          from public_ledger.public_contract import assert_public_contract
           from public_ledger.snapshot_store import read_snapshots
+          from public_ledger.snapshot_validation import validate_snapshot_history
 
           path = Path("public-ledger/state/public-snapshots.jsonl")
           rows = read_snapshots(path)
-          if not rows:
-              raise RuntimeError("公开快照为空")
-          for index, row in enumerate(rows, start=1):
-              assert_public_contract(row, context=f"公开快照第 {index} 行")
-              validate_forward_only_snapshot(row, LAUNCH_DATE)
+          validate_snapshot_history(rows)
           print(f"validated {len(rows)} public snapshot rows")
           PY
 

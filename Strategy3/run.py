@@ -15,6 +15,7 @@ import pandas as pd
 
 from config import locked20_fallback_fingerprint, load_config, universe_codes, validate_locked20_fallback_binding
 from core.fetch import update_history
+from core.corporate_actions import load_corporate_actions
 from db import connect, load_latest, save_run
 from report import write_index
 from strategy import (
@@ -50,6 +51,14 @@ def refresh_history(config: dict) -> None:
                 source=config["data"]["history_source"],
                 cache_dir=cache_dir,
                 start_date=config["data"]["start_date"],
+                adjustment="qfq",
+            )
+            update_history(
+                str(code),
+                source=config["data"]["history_source"],
+                cache_dir=cache_dir,
+                start_date=config["data"]["start_date"],
+                adjustment="none",
             )
         except Exception as exc:
             failed.append((code, repr(exc)))
@@ -298,13 +307,22 @@ def run(*, refresh: bool = True, now: datetime | None = None) -> Path:
     validate_locked20_fallback_binding(config)
     if refresh:
         refresh_history(config)
-    ohlc = load_ohlc(config, end=None)
+    ohlc = load_ohlc(config, end=None, adjustment="qfq")
+    raw_ohlc = load_ohlc(config, end=None, adjustment="none")
+    action_path = ROOT / "corporate_actions.json"
+    actions = load_corporate_actions(action_path, [*universe_codes(config), BENCHMARK_CODE, str(config["third_choice"]["code"])])
     close = ohlc["close"]
     asof = close.index.max()
     official, note = official_close(asof, now)
     if not official:
         raise RuntimeError(note)
-    equity, trades, signal = run_locked20_fallback(ohlc, config, end=str(asof.date()))
+    equity, trades, signal = run_locked20_fallback(
+        ohlc,
+        config,
+        end=str(asof.date()),
+        execution_ohlc=raw_ohlc,
+        corporate_actions=actions,
+    )
     trades.attrs["mode_by_date"] = signal.attrs["mode_by_date"]
     # 2号排名必须使用13只ETF核心面板；601988只能作为独立兜底状态源。
     core_close = close[universe_codes(config)]

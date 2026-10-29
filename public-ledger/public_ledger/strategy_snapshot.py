@@ -7,6 +7,7 @@ never leave this module.
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from datetime import timedelta
@@ -31,6 +32,8 @@ from .position_metrics import (
     position_pnl_pct,
 )
 from .snapshot_store import PUBLIC_ROOT, SNAPSHOT_PATH, read_snapshots
+from .snapshot_history import append_snapshot
+from .snapshot_validation import validate_snapshot_history
 
 
 STRATEGY_ROOT = PUBLIC_ROOT.parent / "Strategy3"
@@ -237,6 +240,8 @@ def _run_forward_only(
     *,
     start: str,
     end: str,
+    execution_ohlc: dict[str, Any] | None = None,
+    corporate_actions: tuple[Any, ...] = (),
 ) -> tuple[Any, Any, Any]:
     """Replay Strategy3 from an empty account at the public launch boundary."""
     import pandas as pd
@@ -292,7 +297,7 @@ def _run_forward_only(
         )
 
     equity, trades = run_backtest(
-        ohlc,
+        execution_ohlc or ohlc,
         signal,
         initial_capital=float(costs["initial_capital"]),
         lot_size=int(costs["lot_size"]),
@@ -312,6 +317,8 @@ def _run_forward_only(
         breakeven_arm=None,
         start_date=start,
         close_exit_rule=close_exit_for_priority,
+        corporate_actions=corporate_actions,
+        price_basis="raw" if (execution_ohlc is not None or corporate_actions) else "unspecified",
     )
     return equity, trades, signal
 
@@ -324,6 +331,7 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
     import pandas as pd
 
     from config import display_names, load_config, validate_locked20_fallback_binding
+    from core.corporate_actions import load_corporate_actions
     from strategy import (
         load_ohlc,
         make_locked20_fallback_instruction,
@@ -333,6 +341,10 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
     validate_locked20_fallback_binding(config)
     names = display_names(config)
     ohlc = load_ohlc(config, end=None)
+    raw_ohlc = load_ohlc(config, end=None, adjustment="none")
+    action_path = STRATEGY_ROOT / "corporate_actions.json"
+    codes = [*config["universe"]["codes"], str(config["third_choice"]["code"])]
+    corporate_actions = load_corporate_actions(action_path, codes)
     close = ohlc["close"]
     asof = close.index.max()
     asof_day = str(asof.date())
@@ -357,6 +369,8 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
         config,
         start=forward_start,
         end=asof_day,
+        execution_ohlc=raw_ohlc,
+        corporate_actions=corporate_actions,
     )
     instruction = make_locked20_fallback_instruction(
         close, ohlc["amount"], asof, config, signal=signal, equity=equity
@@ -364,21 +378,16 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
 
     cutoff = (asof - timedelta(days=365)).isoformat()[:10]
     cutoff = max(cutoff, launch_day)
-    visible_equity = [
-        (str(day.date()), float(value)) for day, value in equity.loc[cutoff:].items()
+    full_equity = [
+        (str(day.date()), float(value)) for day, value in equity.items()
         if str(day.date()) > launch_day
     ]
-    series: list[dict[str, Any]] = []
-    if cutoff == launch_day:
-        series.append(
-            {
-                "date": launch_day,
-                "total_equity": float(INITIAL_CASH),
-                "drawdown": 0.0,
-            }
-        )
+    # 基准始终锚定上线日，再裁剪展示窗口；否则满一年后每天重置基准会触发历史冲突。
+    series: list[dict[str, Any]] = [
+        {"date": launch_day, "total_equity": float(INITIAL_CASH), "drawdown": 0.0}
+    ]
     peak = float(INITIAL_CASH)
-    for day, value in visible_equity:
+    for day, value in full_equity:
         peak = max(peak, value)
         series.append(
             {
@@ -390,6 +399,11 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
     benchmark_equities = _benchmark_equities(series, BENCHMARK_PATH)
     for point, benchmark_equity in zip(series, benchmark_equities):
         point["benchmark_equity"] = benchmark_equity
+    series = [point for point in series if point["date"] >= cutoff]
+    peak = 0.0
+    for point in series:
+        peak = max(peak, point["total_equity"])
+        point["drawdown"] = round(point["total_equity"] / peak - 1.0, 6)
     positions = _position_rows(
         equity.attrs["positions_end"], close, asof, names, trades
     )
@@ -429,7 +443,7 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
             "period_end": series[-1]["date"] if series else None,
             **{
                 **summarize_performance(series, len(visible_fills)),
-                "trading_days": len(visible_equity),
+                "trading_days": sum(point["date"] > launch_day for point in series),
             },
             "series": series,
         },
@@ -443,36 +457,37 @@ def write_snapshot(
     path: Path | None = None,
     *,
     launch_date: str = LAUNCH_DATE,
+    history_path: Path | None = None,
 ) -> Path:
     launch_day = parse_launch_date(launch_date)
     target = path or SNAPSHOT_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if history_path is not None and not history_path.is_file():
+        raise FileNotFoundError("已发布历史快照不存在，拒绝退回启动快照")
+    # CI 工作区每天重建，必须先读取展示仓库的历史，而不是生产仓库的启动副本。
+    existing = read_snapshots(history_path if history_path is not None else target)
+    if history_path is not None or existing:
+        validate_snapshot_history(existing, launch_date=launch_day)
     snapshot = build_snapshot(launch_date=launch_day)
-    validate_forward_only_snapshot(snapshot, launch_day)
-    as_of = snapshot["account"]["as_of"]
-    rows: list[dict[str, Any]] = []
-    for row in read_snapshots(target):
-        account = row.get("account", {})
-        if (
-            account.get("launch_date") != launch_day
-            or str(account.get("as_of") or "") < launch_day
-            or account.get("as_of") == as_of
-        ):
-            continue
-        validate_forward_only_snapshot(row, launch_day)
-        rows.append(row)
-    rows.append(snapshot)
-    rows.sort(key=lambda row: str(row.get("account", {}).get("as_of") or ""))
+    rows = append_snapshot(existing, snapshot, launch_date=launch_day)
+    if rows == existing and (history_path is None or history_path.resolve() == target.resolve()):
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_suffix(".tmp")
-    with temporary.open("w", encoding="utf-8", newline="\n") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
-    temporary.replace(target)
+    try:
+        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+            for row in rows:
+                handle.write(json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
     return target
 
 
-def main() -> None:
-    print(write_snapshot())
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="追加公开快照并保护已发布历史")
+    parser.add_argument("--history", type=Path, help="展示仓库的已发布 JSONL，缺失即停止")
+    args = parser.parse_args(argv)
+    print(write_snapshot(history_path=args.history))
 
 
 if __name__ == "__main__":

@@ -55,6 +55,22 @@ class ProductionWorkflowTest(unittest.TestCase):
         self.assertNotIn("git add -A", publish)
         self.assertIn("git push origin HEAD:main", publish)
 
+    def test_builder_inherits_published_history_before_staging(self) -> None:
+        build = self._step("Build forward-only public snapshot")
+        self.assertIn("--history ../deploy/easyMoney/state/public-snapshots.jsonl", build)
+        self.assertIn("working-directory: public-ledger", build)
+        self.assertLess(self.text.index("Checkout easyMoney publish target"), self.text.index("Build forward-only public snapshot"))
+        self.assertLess(self.text.index("Build forward-only public snapshot"), self.text.index("Stage and validate public snapshot"))
+        self.assertIn("validate_snapshot_history(rows)", self._step("Validate publish payload"))
+
+    def test_adjustment_candidates_are_uploaded_before_public_build(self) -> None:
+        detect = self._step("Detect raw/qfq adjustment candidates")
+        upload = self._step("Upload adjustment candidates for manual review")
+        self.assertIn("python detect_actions.py", detect)
+        self.assertIn("corporate-action-candidates.json", upload)
+        self.assertIn("actions/upload-artifact@v4", upload)
+        self.assertLess(self.text.index("Detect raw/qfq adjustment candidates"), self.text.index("Build forward-only public snapshot"))
+
     def test_cross_repo_access_uses_repo_scoped_deploy_key(self) -> None:
         target = self._step("Checkout easyMoney publish target")
         self.assertIn("repository: ok1991/easyMoney", target)

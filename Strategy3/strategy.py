@@ -32,14 +32,22 @@ def _core_panels(close: pd.DataFrame, amount: pd.DataFrame, config: dict) -> tup
     return close.loc[:, codes], amount.loc[:, codes]
 
 
-def load_ohlc(config: dict | None = None, *, end: str | None = None) -> dict[str, pd.DataFrame]:
+def load_ohlc(
+    config: dict | None = None,
+    *,
+    end: str | None = None,
+    adjustment: str = "qfq",
+) -> dict[str, pd.DataFrame]:
     cfg = config or load_config()
+    if adjustment not in {"qfq", "none"}:
+        raise ValueError("adjustment 只允许 qfq/none")
     cache_dir = ROOT / cfg["data"]["cache_dir"]
     start = str(cfg["data"]["start_date"])
     start = f"{start[:4]}-{start[4:6]}-{start[6:]}" if len(start) == 8 else start
     fields = {name: {} for name in ["open", "high", "low", "close", "volume", "amount"]}
     for code in universe_codes(cfg):
-        path = cache_dir / f"{code}_daily.parquet"
+        suffix = "" if adjustment == "qfq" else "_raw"
+        path = cache_dir / f"{code}_daily{suffix}.parquet"
         if not path.exists():
             raise FileNotFoundError(f"{code} 缺少缓存: {path}")
         frame = pd.read_parquet(path)
@@ -55,7 +63,8 @@ def load_ohlc(config: dict | None = None, *, end: str | None = None) -> dict[str
     third_code = str(third["code"])
     if third_code in universe_codes(cfg):
         raise ValueError("601988不能加入主策略或2号排名股票池")
-    third_path = cache_dir / f"{third_code}_daily.parquet"
+    suffix = "" if adjustment == "qfq" else "_raw"
+    third_path = cache_dir / f"{third_code}_daily{suffix}.parquet"
     if not third_path.exists():
         raise FileNotFoundError(f"{third_code} 缺少兜底策略行情: {third_path}")
     third_frame = pd.read_parquet(third_path)
@@ -598,6 +607,8 @@ def run_locked20_fallback(
     config: dict,
     *,
     end: str | None = None,
+    execution_ohlc: dict[str, pd.DataFrame] | None = None,
+    corporate_actions=(),
     allow_research_factor: bool = False,
     third_ready_override: pd.Series | None = None,
 ):
@@ -635,6 +646,12 @@ def run_locked20_fallback(
     if window.empty:
         raise ValueError("locked20 fallback窗口没有行情")
     actual_end = window.index[-1]
+    execution = execution_ohlc or evaluation_ohlc
+    if execution_ohlc is not None:
+        execution = {
+            name: panel.loc[:actual_end] if end is not None else panel
+            for name, panel in execution_ohlc.items()
+        }
     signal = _make_fallback_target(
         close,
         ohlc["amount"],
@@ -671,7 +688,7 @@ def run_locked20_fallback(
         return {column: str(snapshot.get("third_exit_reason") or "third_exit")} if quantity[column] > 0 else {}
 
     equity, trades = run_backtest(
-        evaluation_ohlc,
+        execution,
         signal,
         initial_capital=float(costs["initial_capital"]),
         lot_size=int(costs["lot_size"]),
@@ -691,6 +708,8 @@ def run_locked20_fallback(
         breakeven_arm=None,
         start_date=start,
         close_exit_rule=close_exit_for_priority,
+        corporate_actions=corporate_actions,
+        price_basis="raw" if (corporate_actions or execution_ohlc is not None) else "unspecified",
     )
     return equity, trades, signal
 
