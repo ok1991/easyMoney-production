@@ -378,6 +378,7 @@ def run_backtest(
         action_ledger=action_ledger, dividend_cash_received=dividend_cash_received,
         receivables_end=float(sum(receivables.values())), cash_end=float(cash),
         positions_end={code: int(current[column]) for column, code in enumerate(codes)},
+        pending_exit_codes=[codes[column] for column in pending_exits],
     )
     if close_entry_rule is not None:
         equity_series.attrs["pending_close_entries"] = {

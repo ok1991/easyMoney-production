@@ -153,9 +153,12 @@ class SnapshotContractTest(unittest.TestCase):
     def test_command_line_passes_explicit_history(self) -> None:
         from public_ledger.strategy_snapshot import main
 
-        with patch("public_ledger.strategy_snapshot.write_snapshot", return_value=Path("output.jsonl")) as writer:
+        import pandas as pd
+        close = pd.DataFrame({"601988": [7.0]}, index=pd.to_datetime(["2026-10-30"]))
+        with patch("strategy.load_ohlc", return_value={"close": close}), patch("core.trading_calendar.require_latest_close") as freshness, patch("public_ledger.strategy_snapshot.write_snapshot", return_value=Path("output.jsonl")) as writer:
             main(["--history", "published.jsonl"])
         writer.assert_called_once_with(history_path=Path("published.jsonl"))
+        freshness.assert_called_once_with("2026-10-30")
 
     def test_strategy_binding_and_launch_capital_are_explicit(self) -> None:
         from config import load_config, validate_locked20_fallback_binding

@@ -34,6 +34,7 @@ from .position_metrics import (
 from .snapshot_store import PUBLIC_ROOT, SNAPSHOT_PATH, read_snapshots
 from .snapshot_history import append_snapshot
 from .snapshot_validation import validate_snapshot_history
+from .reference_plan import build_reference_plan
 
 
 STRATEGY_ROOT = PUBLIC_ROOT.parent / "Strategy3"
@@ -247,7 +248,7 @@ def _run_forward_only(
     import pandas as pd
 
     from strategy import (
-        _make_fallback_target,
+        reference_target,
         _rolling_mean,
         ma20_exit,
         run_backtest,
@@ -255,7 +256,7 @@ def _run_forward_only(
     )
 
     close = ohlc["close"]
-    signal = _make_fallback_target(
+    signal = reference_target(
         close,
         ohlc["amount"],
         start,
@@ -333,6 +334,7 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
     from config import display_names, load_config, validate_locked20_fallback_binding
     from core.corporate_actions import load_corporate_actions
     from strategy import (
+        REFERENCE_SIGNAL_CUTOVER,
         load_ohlc,
         make_locked20_fallback_instruction,
     )
@@ -346,6 +348,8 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
     codes = [*config["universe"]["codes"], str(config["third_choice"]["code"])]
     corporate_actions = load_corporate_actions(action_path, codes)
     close = ohlc["close"]
+    if not close.index.equals(raw_ohlc["close"].index) or not close.columns.equals(raw_ohlc["close"].columns):
+        raise RuntimeError("raw/qfq 日期或代码不一致，停止发布")
     asof = close.index.max()
     asof_day = str(asof.date())
     if asof_day < launch_day:
@@ -373,7 +377,7 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
         corporate_actions=corporate_actions,
     )
     instruction = make_locked20_fallback_instruction(
-        close, ohlc["amount"], asof, config, signal=signal, equity=equity
+        close, ohlc["amount"], asof, config, signal=signal, equity=equity, account_start=forward_start
     )
 
     cutoff = (asof - timedelta(days=365)).isoformat()[:10]
@@ -416,11 +420,17 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
 
     code = instruction.get("code")
     visible_fills = _visible_fills(trades, names, cutoff)
+    plan = build_reference_plan(
+        {"signal_date": instruction["asof"], "execute_date": instruction["next_session"],
+         "action": instruction["action"], "code": code, "name": names.get(code, "") if code else None},
+        positions, float(equity.attrs["cash_end"]), raw_ohlc["close"].loc[asof], names, config["costs"],
+    )
     snapshot = {
         "account": {
             "name": "Public Ledger",
             "as_of": asof_day,
             "launch_date": launch_day,
+            "model": "STANDARD_10000", "signal_cutover": REFERENCE_SIGNAL_CUTOVER,
         },
         "valuation": {
             "date": asof_day,
@@ -429,15 +439,10 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
             "total_equity": _money(total_equity),
         },
         "positions": positions,
-        "next_instruction": {
-            "signal_date": instruction["asof"],
-            "execute_date": instruction["next_session"],
-            "action": instruction["action"],
-            "code": code,
-            "name": names.get(code, "") if code else None,
-            "quantity": None,
-            "status": "PENDING",
-        },
+        "next_instruction": plan,
+        "assumptions": {"initial_cash": float(INITIAL_CASH), **{
+            key: config["costs"][key] for key in ("lot_size", "commission_pct", "min_commission", "slippage_pct")
+        }, "execution": "NEXT_RAW_OPEN", "valuation": "RAW_CLOSE"},
         "fills": visible_fills,
         "performance": {
             "period_start": series[0]["date"] if series else None,
@@ -488,6 +493,11 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="追加公开快照并保护已发布历史")
     parser.add_argument("--history", type=Path, help="展示仓库的已发布 JSONL，缺失即停止")
     args = parser.parse_args(argv)
+    if str(STRATEGY_ROOT) not in sys.path:
+        sys.path.insert(0, str(STRATEGY_ROOT))
+    from core.trading_calendar import require_latest_close
+    from strategy import load_ohlc
+    require_latest_close(str(load_ohlc()["close"].index.max().date()))
     print(write_snapshot(history_path=args.history))
 
 

@@ -722,38 +722,51 @@ def make_locked20_fallback_instruction(
     *,
     signal: pd.DataFrame | None = None,
     equity: pd.Series | None = None,
+    account_start: str | None = None,
 ) -> dict:
     """生成locked20主策略+2号补位的下一开盘指令。"""
     asof = pd.Timestamp(asof)
     if asof not in close.index:
         raise ValueError("截止日期不在行情里")
-    start = config["window"]["start"]
+    start = account_start or config["window"]["start"]
+    make_target = reference_target if account_start else _make_fallback_target
     if signal is None:
-        signal = _make_fallback_target(close, amount, start, asof, config)
+        signal = make_target(close, amount, start, asof, config)
     snapshots = signal.attrs.get("snapshots") or []
     snap = next((row for row in snapshots if row["date"] == str(asof.date())), None)
     if snap is None:
         raise ValueError("locked20 fallback收盘状态缺失")
 
     later = close.index[close.index > asof]
-    evaluation_end = pd.Timestamp(later[0]) if len(later) else asof + pd.offsets.BusinessDay(1)
-    if evaluation_end not in close.index:
-        evaluation_end = asof + pd.offsets.BusinessDay(1)
+    from core.trading_calendar import next_session
+
+    evaluation_end = pd.Timestamp(later[0]) if len(later) else pd.Timestamp(next_session(str(asof.date())))
     if evaluation_end not in close.index:
         extended_close = pd.concat([close, pd.DataFrame(index=[evaluation_end], columns=close.columns, dtype=float)]).sort_index()
         extended_amount = pd.concat([amount.reindex_like(close), pd.DataFrame(index=[evaluation_end], columns=close.columns, dtype=float)]).sort_index()
-        signal = _make_fallback_target(extended_close, extended_amount, start, evaluation_end, config)
+        signal = make_target(extended_close, extended_amount, start, evaluation_end, config)
         snapshots = signal.attrs.get("snapshots") or []
 
     next_key = str(evaluation_end.date())
     snap_next = next((row for row in snapshots if row["date"] == next_key), None)
     if snap_next is None:
         raise ValueError("locked20 fallback下一交易日状态缺失")
-    held = snap.get("held")
+    actual_positions = equity.attrs.get("positions_end") if equity is not None else None
+    held_codes = [code for code, quantity in (actual_positions or {}).items() if quantity > 0]
+    if len(held_codes) > 1:
+        raise ValueError("标准模型只支持单一持仓")
+    held = (held_codes[0] if held_codes else None) if actual_positions is not None else snap.get("held")
     pending_sell = snap.get("pending_sell")
     next_mode = snap_next.get("mode")
-    next_held = snap_next.get("held")
-    if next_held and (not held or pending_sell):
+    target = signal.loc[evaluation_end]
+    targets = list(target[target > 0].index)
+    if len(targets) > 1:
+        raise ValueError("标准模型下一开盘出现多个目标")
+    next_held = str(targets[0]) if targets else None
+    pending_exits = equity.attrs.get("pending_exit_codes", []) if equity is not None else []
+    if next_held in pending_exits or (actual_positions is None and next_held == pending_sell):
+        next_held = None
+    if next_held and next_held != held:
         action, code, weight = "BUY", next_held, 1.0
         sold = pending_sell or held
         mode_name = {"primary": "主策略", "fallback": "2号补位", "third": "兜底策略"}.get(next_mode, next_mode)
@@ -792,6 +805,24 @@ def make_locked20_fallback_instruction(
             "exit": bool(snap_next.get("third_exit")),
         },
     }
+
+
+# 只在未来明确切换连续信号，不重写此前按上线日起算的已发布账户路径。
+REFERENCE_SIGNAL_CUTOVER = "2026-11-02"
+
+
+def reference_target(close, amount, account_start, end, config):
+    legacy = _make_fallback_target(close, amount, account_start, end, config)
+    if pd.Timestamp(end) < pd.Timestamp(REFERENCE_SIGNAL_CUTOVER):
+        return legacy
+    continuous = _make_fallback_target(close, amount, config["window"]["start"], end, config)
+    legacy.loc[REFERENCE_SIGNAL_CUTOVER:] = continuous.loc[REFERENCE_SIGNAL_CUTOVER:]
+    for key in ("snapshots", "decisions"):
+        legacy.attrs[key] = [row for row in legacy.attrs[key] if row["date"] < REFERENCE_SIGNAL_CUTOVER] + [
+            row for row in continuous.attrs[key] if row["date"] >= REFERENCE_SIGNAL_CUTOVER
+        ]
+    legacy.attrs["mode_by_date"].update({key: mode for key, mode in continuous.attrs["mode_by_date"].items() if key >= REFERENCE_SIGNAL_CUTOVER})
+    return legacy
 
 
 def make_signal(close: pd.DataFrame, amount: pd.DataFrame, start, end, rules: dict) -> pd.DataFrame:
