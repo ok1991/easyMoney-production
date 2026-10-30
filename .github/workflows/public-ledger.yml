@@ -2,7 +2,7 @@ name: public-ledger-production
 
 on:
   schedule:
-    - cron: "30 8 * * 1-5"
+    - cron: "30 6 * * 1-5"
   workflow_dispatch:
     inputs:
       no_refresh:
