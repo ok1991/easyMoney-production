@@ -2,8 +2,13 @@ name: public-ledger-production
 
 on:
   schedule:
-    - cron: "13 10 * * 1-5"
+    - cron: "13 11 * * 1-5"
   workflow_dispatch:
+    inputs:
+      source:
+        description: "自动化来源（手动运行请保留默认值）"
+        type: string
+        default: manual
 
 permissions:
   contents: read
@@ -32,30 +37,43 @@ jobs:
           path: deploy/easyMoney
           ssh-key: ${{ secrets.EASYMONEY_DEPLOY_KEY }}
 
-      - uses: actions/setup-python@v6
+      - name: Check last published close
+        id: gate
+        env:
+          DISPATCH_SOURCE: ${{ inputs.source }}
+        run: python3 -m public_ledger.publish_gate --history deploy/easyMoney/state/public-snapshots.jsonl
+
+      - name: Set up Python
+        if: steps.gate.outputs.publish == 'true'
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements.txt
 
       - name: Install
+        if: steps.gate.outputs.publish == 'true'
         run: python -m pip install -r requirements.txt
 
       - name: Test production code
+        if: steps.gate.outputs.publish == 'true'
         run: |
           python -m unittest discover -s tests -v
           python -m compileall -q Strategy3 public-ledger tests
           node --test tests/test_public_ledger_scheduler.mjs
 
       - name: Refresh market data
+        if: steps.gate.outputs.publish == 'true'
         run: python run.py
         working-directory: Strategy3
 
       - name: Detect raw/qfq adjustment candidates
+        if: steps.gate.outputs.publish == 'true'
         run: python detect_actions.py
         working-directory: Strategy3
 
       - name: Upload adjustment candidates for manual review
+        if: steps.gate.outputs.publish == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: corporate-action-candidates-${{ github.run_id }}
@@ -64,12 +82,14 @@ jobs:
           retention-days: 30
 
       - name: Build forward-only public snapshot
+        if: steps.gate.outputs.publish == 'true'
         run: >-
           python -m public_ledger.strategy_snapshot
           --history ../deploy/easyMoney/state/public-snapshots.jsonl
         working-directory: public-ledger
 
       - name: Validate publish payload
+        if: steps.gate.outputs.publish == 'true'
         run: |
           python - <<'PY'
           from pathlib import Path
@@ -84,6 +104,7 @@ jobs:
           PY
 
       - name: Stage and validate public snapshot
+        if: steps.gate.outputs.publish == 'true'
         working-directory: deploy/easyMoney
         run: |
           set -euo pipefail
@@ -101,6 +122,7 @@ jobs:
           fi
 
       - name: Publish public snapshot only
+        if: steps.gate.outputs.publish == 'true'
         working-directory: deploy/easyMoney
         run: |
           set -euo pipefail

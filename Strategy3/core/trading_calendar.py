@@ -1,18 +1,17 @@
-"""Reviewed exchange calendar; unknown years fail closed instead of guessing."""
+"""Explicit exchange calendar; unknown years fail closed instead of guessing."""
 
+import json
+import logging
+from collections.abc import Iterable
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 
-# 上交所2026年休市安排；周末调休不意味着证券市场开市。
-# https://www.sse.com.cn/disclosure/dealinstruc/closed/
-HOLIDAY_RANGES = {
-    2026: (
-        ("2026-01-01", "2026-01-03"), ("2026-02-15", "2026-02-23"),
-        ("2026-04-04", "2026-04-06"), ("2026-05-01", "2026-05-05"),
-        ("2026-06-19", "2026-06-21"), ("2026-09-25", "2026-09-27"),
-        ("2026-10-01", "2026-10-07"),
-    ),
+CALENDAR = {
+    int(year): entry for year, entry in json.loads(
+        Path(__file__).with_name("exchange-calendar.json").read_text(encoding="utf-8")
+    ).items()
 }
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -21,11 +20,25 @@ class UnverifiedCalendarYearError(ValueError):
     pass
 
 
+def calendar_status(year: int) -> str:
+    status = CALENDAR.get(year, {}).get("status")
+    if status not in {"exchange_confirmed", "provisional"}:
+        raise UnverifiedCalendarYearError(f"尚未配置 {year} 年交易日历，停止发布")
+    return status
+
+
+def log_provisional_calendar(years: Iterable[int], *, context: str) -> None:
+    for year in sorted(set(years)):
+        if calendar_status(year) == "provisional":
+            entry = CALENDAR[year]
+            logging.getLogger(__name__).warning("%s：使用 %s 年临时交易日历，%s 来源：%s", context, year, entry["note"], entry["source"])
+
+
 def is_session(day: date) -> bool:
-    if day.year not in HOLIDAY_RANGES:
-        raise UnverifiedCalendarYearError(f"尚未核实 {day.year} 年交易日历，停止生成指令")
+    calendar_status(day.year)
+    key = day.isoformat()
     return day.weekday() < 5 and not any(
-        start <= day.isoformat() <= end for start, end in HOLIDAY_RANGES[day.year]
+        start <= key <= end for start, end in CALENDAR[day.year]["holidays"]
     )
 
 
@@ -36,8 +49,9 @@ def next_session(day: str) -> str:
     return candidate.isoformat()
 
 
-def _latest_closed_session(now: datetime | None) -> str:
+def latest_closed_session(now: datetime | None = None) -> str:
     now = (now or datetime.now(SHANGHAI)).astimezone(SHANGHAI)
+    calendar_status(now.year)
     expected = now.date()
     if now.time() < time(15, 5):
         expected -= timedelta(days=1)
@@ -46,11 +60,17 @@ def _latest_closed_session(now: datetime | None) -> str:
     return expected.isoformat()
 
 
-def require_calendar_coverage(now: datetime | None = None) -> None:
-    next_session(_latest_closed_session(now))
+def require_calendar_coverage(now: datetime | None = None) -> str:
+    now = (now or datetime.now(SHANGHAI)).astimezone(SHANGHAI)
+    close = latest_closed_session(now)
+    following = next_session(close)
+    log_provisional_calendar(
+        range(int(close[:4]), int(following[:4]) + 1), context=f"收盘 {close}，下一交易日 {following}"
+    )
+    return close
 
 
 def require_latest_close(day: str, now: datetime | None = None) -> None:
-    expected = _latest_closed_session(now)
+    expected = latest_closed_session(now)
     if day != expected:
         raise RuntimeError(f"行情过期或未收盘：需要 {expected}，实际 {day}，停止发布")

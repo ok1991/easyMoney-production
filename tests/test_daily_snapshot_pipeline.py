@@ -19,7 +19,6 @@ sys.path.insert(0, str(ROOT / "Strategy3"))
 
 import run as daily_runner
 from config import load_config, universe_codes
-from core.trading_calendar import HOLIDAY_RANGES
 from public_ledger.launch import bootstrap_snapshot
 from public_ledger.snapshot_store import read_snapshots
 from public_ledger.strategy_snapshot import write_snapshot
@@ -28,14 +27,13 @@ from public_ledger.strategy_snapshot import write_snapshot
 class DailySnapshotPipelineTest(unittest.TestCase):
     def test_daily_refresh_checks_calendar_before_accessing_quotes(self) -> None:
         shanghai = ZoneInfo("Asia/Shanghai")
-        cutoff = datetime(2026, 12, 31, 15, 5, tzinfo=shanghai)
+        cutoff = datetime(2027, 12, 31, 15, 5, tzinfo=shanghai)
         with (
-            patch.dict(HOLIDAY_RANGES, {2026: ()}, clear=True),
             patch.object(daily_runner, "refresh_history", side_effect=RuntimeError("offline refresh checkpoint")) as refresh,
             patch.object(daily_runner, "load_ohlc") as load_quotes,
         ):
-            for now in (cutoff, datetime(2027, 1, 4, 16, 30, tzinfo=shanghai)):
-                with self.subTest(now=now), self.assertRaisesRegex(ValueError, "尚未核实 2027 年交易日历"):
+            for now in (cutoff, datetime(2028, 1, 4, 19, 13, tzinfo=shanghai)):
+                with self.subTest(now=now), self.assertRaisesRegex(ValueError, "尚未配置 2028 年交易日历"):
                     daily_runner.run(now=now)
             refresh.assert_not_called()
             load_quotes.assert_not_called()
@@ -43,6 +41,20 @@ class DailySnapshotPipelineTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "offline refresh checkpoint"):
                 daily_runner.run(now=cutoff.replace(minute=4))
             refresh.assert_called_once()
+
+    def test_provisional_close_validates_refreshed_quotes_before_alignment(self) -> None:
+        now = datetime(2027, 1, 4, 19, 13, tzinfo=ZoneInfo("Asia/Shanghai"))
+        with (
+            patch.object(daily_runner, "refresh_history") as refresh,
+            patch.object(daily_runner, "require_quote_coverage", side_effect=RuntimeError("行情缺行")) as coverage,
+            patch.object(daily_runner, "load_ohlc") as aligned,
+            self.assertLogs("core.trading_calendar", "WARNING"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "行情缺行"):
+                daily_runner.run(now=now)
+            refresh.assert_called_once()
+            coverage.assert_called_once_with(refresh.call_args.args[0], "2027-01-04")
+            aligned.assert_not_called()
 
     def test_local_no_refresh_flag_is_preserved(self) -> None:
         with patch.object(sys, "argv", ["run.py", "--no-refresh"]), patch.object(daily_runner, "run") as run_daily:

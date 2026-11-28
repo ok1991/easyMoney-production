@@ -5,4 +5,7 @@ workers_dev = false
 preview_urls = false
 
 [triggers]
-crons = ["52 10 * * MON-FRI"]
+crons = ["52 10 * * MON-FRI", "55 11 * * MON-FRI"]
+
+[observability]
+enabled = true

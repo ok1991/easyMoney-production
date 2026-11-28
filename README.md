@@ -11,28 +11,46 @@ Cloudflare Pages 仅从 `easyMoney` 构建静态站点，不参与数据更新�
 - `public-ledger/public_ledger/`：公开快照构建与契约校验代码。
 - `public-ledger/state/public-snapshots.jsonl`：`2026-10-25` 启动快照。
 - `.github/workflows/public-ledger.yml`：工作日定时任务与手动触发入口。
-- `ops/public-ledger-scheduler/`：独立的 Cloudflare Worker 定时触发器，需单独部署。
+- `ops/public-ledger-scheduler/`：独立的 Cloudflare Worker 主触发与网站检查，需单独部署。
 
 不包含 `Strategy3/data/`、`Strategy3/state/`、SQLite、备份、`.env`、日志、
 本机路径或 `easyMoney` 的静态站点代码。
 
 ## 每日流程
 
-Cloudflare Worker 在北京时间周一至周五 18:52 请求 GitHub Actions 启动。
-GitHub 自带排程仍为 18:13，可能先于 Cloudflare 启动，也可能延迟。
-周一至周五的交易所休市日也在排程内。两种定时触发和网页手动运行走同一流程：
+北京时间周一至周五 **18:52** 由 Cloudflare Worker 主触发 GitHub Actions，
+**19:13** 由 GitHub 自带排程兜底。排程含工作日休市，实际启动和站点更新可能延后：
 
-1. 检出生产代码和展示仓库，安装 Python 依赖，运行生产端测试和语法检查。
-2. 在 `Strategy3/` 运行 `python run.py`。刷新腾讯行情前，按北京时间 15:05
-   的规则确定最近已收盘交易日及其下一交易日；所需日历未核实时报告缺失年份并停止。
+1. 检出生产代码和展示仓库。两路自动运行都检查展示仓库的最近收盘快照，
+   已发布就跳过，不安装依赖、不拉行情；手动运行保留 `source` 默认值，始终走完整流程。
+2. 安装依赖并运行生产端测试，在 `Strategy3/` 运行 `python run.py`。刷新前按北京时间
+   15:05 确认最近收盘日及其下一交易日；所需年份未配置则停止。对齐前逐日核对
+   原始价、前复权价和基准行情；缺行、日期不一致或与日历冲突都报告标的和日期并停发。
 3. 检测原始行情和前复权行情之间的公司行动候选，上传供人工复核的 Actions 附件。
-4. 确认行情日期覆盖最近已收盘交易日，再读取展示仓库的已发布历史并追加新快照。
+4. 生成公开快照的命令再次校验收盘与行情，再读取展示仓库的已发布历史并追加。
    历史缺失、为空或被改写时停止，不覆盖最后一次成功发布的快照。
 5. 校验合并后的 JSONL，再用展示仓库重建站点并运行 Python 和 JavaScript 测试。
    仅在 JSONL 有变化时提交 `state/public-snapshots.jsonl`，推送到 `easyMoney/main`。
 
 网页上的手动运行入口不提供「只复算」选项。仅在本地且已有行情缓存时，才可在
-`Strategy3/` 运行 `python run.py --no-refresh` 跳过下载；仍需满足收盘和交易日要求。
+`Strategy3/` 运行 `python run.py --no-refresh` 复算本地报告，不绕过公开快照的发布检查。
+
+### 交易日历和行情例外
+
+- Python 与 Worker 共用 `Strategy3/core/exchange-calendar.json`。2026 年沿用
+  [上交所休市安排](https://www.sse.com.cn/disclosure/dealinstruc/closed/)；2027 年按
+  [国务院办公厅放假通知](https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm)
+  暂定 **1 月 1–3 日、2 月 5–13 日、4 月 3–5 日、5 月 1–5 日、6 月 9 日、9 月 15 日、10 月 1–7 日**休市（含首尾）。
+  周六、周日仍休市，即使调休上班。2026 年 12 月 31 日后的下一交易日暂定为 **2027 年 1 月 4 日**。
+- **2027 年尚未经交易所确认。** 临时日历可用于发布和预计复核日，使用时记入日志。
+  正式公告发布后，以交易所安排为准：更新节假日、`status` 与公告来源，重跑测试并重新部署
+  Worker。若差异涉及已发布的执行日或预计复核日，先人工核对，不覆盖历史。
+  最近收盘日或下一交易日所需年份未配置时停发，不推算其他年份。
+- 缺行情只可用 `Strategy3/quote-coverage-exceptions.json` 中经人工核实的例外解释：
+  写入 `code`、官方公告链接 `source`，以及 `kind: pre_listing` 的 `listed_on`，或
+  `kind: suspension` 的 `start`、`end`（含首尾，只限历史全天停牌）。不要从首条行情
+  或缺行倒推例外。两套行情仍须同日有数据或同日无数据。最近收盘日不接受缺行情例外，
+  也不补价；未配置日历的早年历史继续按原方式回放。
 
 ## 启用独立定时器
 
@@ -46,12 +64,21 @@ wrangler secret put GITHUB_ACTIONS_TOKEN
 
 为 Worker 单独创建细粒度 GitHub 令牌，只授权 `ok1991/easyMoney-production` 的
 `Actions: Read and write`，在第二条命令的交互提示中录入。不要复用写部署密钥，也不要
-将令牌写入配置或提交仓库。Worker 不开放公网地址，只请求运行 `main` 上的现有工作流。
-启用前只有 GitHub 兜底排程；启用后若两路都运行，同日同内容也不会重复发布。
+将令牌写入配置或提交仓库。Worker 不开放公网地址，主触发只请求运行 `main` 上的现有工作流。
+更新现有 Worker 时，先推送和确认 GitHub 工作流，再 `wrangler deploy`，无需重新录入令牌。
 实际站点更新还取决于 GitHub 运行与 Cloudflare Pages 构建完成时间。
 
-仅调整时间时，在 `wrangler.toml` 中按 UTC 修改 `crons`，再运行
-`wrangler triggers deploy --config wrangler.toml`，无需重新录入令牌。
+仅调整时间时，在 `wrangler.toml` 的 `crons` 和 `worker.mjs` 的对应分流条件中同步修改
+UTC 时间，离线验证后重新部署。GitHub 兜底时间在 `.github/workflows/public-ledger.yml`。
+
+### 网站发布检查
+
+Worker 在北京时间周一至周五 **19:55** 直接读取网站的 `data/public-snapshot.json`，
+以最近已收盘交易日判断（休市日向前找，不要求当天快照）。在 Cloudflare Worker 日志中
+查找 `public_snapshot_check`：`updated` 已更新、`stale` 数据过期、`site_unreachable`
+网站或快照不可读、`calendar_uncertain` 日历缺失或网站日期与预计收盘冲突。
+按临时日历判断会明确标记。每年 12 月 15 日起，下一年仍未经交易所确认时额外记录
+`calendar_review_reminder`。检查及提醒**只记日志，不发通知、不自动补跑**。
 
 ## 历史保护与财务校验
 
@@ -101,13 +128,9 @@ python -m public_ledger.strategy_snapshot --history ../deploy/easyMoney/state/pu
   印花税、额外规费、涨跌停排队和市场冲击，实际开盘成交量价不保证一致。
 - 连续策略状态和原 20 交易日锚点自 **2026-11-02 开盘**接入。此前保留
   上线日起算的目标，模型资金不重置，已发布成交和资产不重写。
-- 新快照按原锚点与已核实的交易日历提供主策略下次 20 个交易日复核的预计收盘日期。
+- 新快照按原锚点与已配置的交易日历提供主策略下次 20 个交易日复核的预计收盘日期。
   复核不等于成交。如果只是这项预测缺少未来日历，页面显示「待交易日历确认」，
   不影响已满足日历和行情要求的当日发布；同日重跑不回填旧快照。
-- 休市日按[上交所休市公告](https://www.sse.com.cn/disclosure/dealinstruc/closed/)维护，
-  不用公共假期推算交易日。待 2027 年安排正式公布后，更新
-  `Strategy3/core/trading_calendar.py` 和跨年测试并记录公告链接，目标为
-  2026 年 12 月 31 日收盘前；每日预检缺少所需年份时停止发布。
 - 计划是收盘估算，不预知次日跳空、停牌或公司行动后的最终可交易份额。
   涉及份额折算/分红时仍需核对公告和人工台账，不应直接照抄估算数量。
 

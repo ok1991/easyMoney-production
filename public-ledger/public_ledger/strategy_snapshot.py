@@ -334,6 +334,7 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
     from config import display_names, load_config, validate_locked20_fallback_binding
     from core.corporate_actions import load_corporate_actions
     from core.rules import next_scheduled_review_date
+    from core.trading_calendar import log_provisional_calendar
     from strategy import (
         REFERENCE_SIGNAL_CUTOVER,
         load_ohlc,
@@ -427,10 +428,13 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
         positions, float(equity.attrs["cash_end"]), raw_ohlc["close"].loc[asof], names, config["costs"],
     )
     if asof_day >= REFERENCE_SIGNAL_CUTOVER:
-        plan["next_primary_review_date"] = next_scheduled_review_date(
+        review_date = next_scheduled_review_date(
             close.loc[config["window"]["start"]:asof].index,
             int(config["locked_daily"]["rebalance_days"]),
         )
+        if review_date:
+            log_provisional_calendar([int(review_date[:4])], context=f"预计复核日 {review_date}")
+        plan["next_primary_review_date"] = review_date
     snapshot = {
         "account": {
             "name": "Public Ledger",
@@ -506,9 +510,12 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if str(STRATEGY_ROOT) not in sys.path:
         sys.path.insert(0, str(STRATEGY_ROOT))
-    from core.trading_calendar import require_latest_close
-    from strategy import load_ohlc
-    require_latest_close(str(load_ohlc()["close"].index.max().date()))
+    from config import load_config
+    from core.quote_coverage import require_quote_coverage
+    from core.trading_calendar import require_calendar_coverage
+
+    expected_close = require_calendar_coverage()
+    require_quote_coverage(load_config(), expected_close, benchmark_path=BENCHMARK_PATH)
     print(write_snapshot(history_path=args.history))
 
 

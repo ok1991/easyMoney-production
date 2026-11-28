@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "Strategy3"))
 
 from core.engine import run_backtest
 from core.rules import next_scheduled_review_date
-from core.trading_calendar import HOLIDAY_RANGES, next_session, require_latest_close
+from core.trading_calendar import next_session, require_latest_close
 from public_ledger.reference_plan import build_reference_plan
 from public_ledger.snapshot_validation import validate_reference_plan
 from strategy import _make_fallback_target, make_locked20_fallback_instruction, reference_target
@@ -142,11 +142,6 @@ class InstructionAndCalendarTest(unittest.TestCase):
         self.assertEqual(next_session("2026-09-30"), "2026-10-08")
         self.assertEqual(next_session("2026-10-30"), "2026-11-02")
 
-    def test_calendar_crosses_year_with_fixture_holidays(self):
-        holidays = {2026: (), 2027: (("2027-01-01", "2027-01-04"),)}
-        with patch.dict(HOLIDAY_RANGES, holidays, clear=True):
-            self.assertEqual(next_session("2026-12-31"), "2027-01-05")
-
     def test_next_review_skips_holidays_and_excludes_the_current_close(self):
         sessions = pd.bdate_range("2026-09-03", "2026-09-30").drop(pd.Timestamp("2026-09-25"))
         self.assertEqual(next_scheduled_review_date(sessions, 20), "2026-10-08")
@@ -154,10 +149,13 @@ class InstructionAndCalendarTest(unittest.TestCase):
         self.assertEqual(next_scheduled_review_date(sessions, 20), "2026-11-05")
 
     def test_next_review_is_unknown_when_only_the_next_open_is_verified(self):
-        sessions = pd.DatetimeIndex(["2026-12-30"])
-        with patch.dict(HOLIDAY_RANGES, {2026: ()}, clear=True):
-            self.assertEqual(next_session("2026-12-30"), "2026-12-31")
-            self.assertIsNone(next_scheduled_review_date(sessions, 20))
+        sessions = pd.DatetimeIndex(["2027-12-30"])
+        self.assertEqual(next_session("2027-12-30"), "2027-12-31")
+        self.assertIsNone(next_scheduled_review_date(sessions, 20))
+
+    def test_review_date_can_use_provisional_calendar(self):
+        sessions = pd.bdate_range("2026-12-07", "2026-12-31")
+        self.assertEqual(next_scheduled_review_date(sessions, 20), "2027-01-04")
 
     def test_freshness_rejects_old_quotes_after_close(self):
         tz = ZoneInfo("Asia/Shanghai")

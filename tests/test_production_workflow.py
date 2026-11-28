@@ -25,16 +25,33 @@ class ProductionWorkflowTest(unittest.TestCase):
         return match.group("body")
 
     def test_schedule_and_manual_use_one_refresh_step(self) -> None:
-        self.assertIn('cron: "13 10 * * 1-5"', self.text)
+        self.assertIn('cron: "13 11 * * 1-5"', self.text)
         self.assertRegex(self.text, r"(?m)^  workflow_dispatch:\s*$")
+        self.assertIn("default: manual", self.text)
         self.assertNotIn("no_refresh", self.text)
         self.assertNotIn("--no-refresh", self.text)
         refresh = self._step("Refresh market data")
-        self.assertNotRegex(refresh, r"(?m)^\s*if:")
+        self.assertIn("if: steps.gate.outputs.publish == 'true'", refresh)
         self.assertIn("working-directory: Strategy3", refresh)
         command = r"(?m)^        run: python run\.py$"
         self.assertRegex(refresh, command)
         self.assertEqual(len(re.findall(command, self.text)), 1)
+
+    def test_deduplication_precedes_all_post_checkout_work(self) -> None:
+        name = "Check last published close"
+        gate = self._step(name)
+        self.assertIn("id: gate", gate)
+        self.assertIn("DISPATCH_SOURCE: ${{ inputs.source }}", gate)
+        self.assertIn("-m public_ledger.publish_gate --history deploy/easyMoney/state/public-snapshots.jsonl", gate)
+        self.assertLess(self.text.index("Checkout easyMoney publish target"), self.text.index(name))
+        self.assertIn("cancel-in-progress: false", self.text)
+        tail = self.text.split(name, 1)[1]
+        steps = re.findall(r"(?m)^      - name: (.+)$", tail)
+        self.assertEqual(steps[0], "Set up Python")
+        self.assertEqual(steps[-1], "Publish public snapshot only")
+        for step in steps:
+            with self.subTest(step=step):
+                self.assertIn("if: steps.gate.outputs.publish == 'true'", self._step(step))
 
     def test_publish_scope_is_only_the_public_snapshot(self) -> None:
         publish = self._step("Publish public snapshot only")

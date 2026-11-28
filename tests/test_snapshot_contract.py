@@ -168,14 +168,20 @@ class SnapshotContractTest(unittest.TestCase):
         self.assertEqual(append_snapshot([], bootstrap_snapshot()), [bootstrap_snapshot()])
 
     def test_command_line_passes_explicit_history(self) -> None:
-        from public_ledger.strategy_snapshot import main
+        from public_ledger.strategy_snapshot import BENCHMARK_PATH, main
 
-        import pandas as pd
-        close = pd.DataFrame({"601988": [7.0]}, index=pd.to_datetime(["2026-10-30"]))
-        with patch("strategy.load_ohlc", return_value={"close": close}), patch("core.trading_calendar.require_latest_close") as freshness, patch("public_ledger.strategy_snapshot.write_snapshot", return_value=Path("output.jsonl")) as writer:
+        with (
+            patch("config.load_config", return_value={}) as config,
+            patch("core.trading_calendar.require_calendar_coverage", return_value="2026-10-30"),
+            patch("core.quote_coverage.require_quote_coverage") as coverage,
+            patch("public_ledger.strategy_snapshot.write_snapshot", return_value=Path("output.jsonl")) as writer,
+        ):
             main(["--history", "published.jsonl"])
+            coverage.assert_called_once_with(config.return_value, "2026-10-30", benchmark_path=BENCHMARK_PATH)
+            coverage.side_effect = RuntimeError("510300 行情缺行")
+            with self.assertRaisesRegex(RuntimeError, "510300 行情缺行"):
+                main(["--history", "published.jsonl"])
         writer.assert_called_once_with(history_path=Path("published.jsonl"))
-        freshness.assert_called_once_with("2026-10-30")
 
     def test_strategy_binding_and_launch_capital_are_explicit(self) -> None:
         from config import load_config, validate_locked20_fallback_binding

@@ -16,6 +16,7 @@ import pandas as pd
 from config import locked20_fallback_fingerprint, load_config, universe_codes, validate_locked20_fallback_binding
 from core.fetch import update_history
 from core.corporate_actions import load_corporate_actions
+from core.quote_coverage import BENCHMARK_CODE, market_codes, require_quote_coverage
 from core.trading_calendar import require_calendar_coverage
 from db import connect, load_latest, save_run
 from report import write_index
@@ -39,13 +40,10 @@ def _today() -> datetime:
     return datetime.now(SHANGHAI)
 
 
-BENCHMARK_CODE = "510300"
-
-
 def refresh_history(config: dict) -> None:
     cache_dir = ROOT / config["data"]["cache_dir"]
     failed = []
-    for code in _refresh_codes(config):
+    for code in market_codes(config):
         try:
             update_history(
                 str(code),
@@ -65,15 +63,6 @@ def refresh_history(config: dict) -> None:
             failed.append((code, repr(exc)))
     if failed:
         raise RuntimeError(f"拉行情失败: {failed}")
-
-
-def _refresh_codes(config: dict) -> list[str]:
-    """主池、对照和兜底策略都要刷新，不能让601988用旧缓存参与决策。"""
-    codes = [*universe_codes(config), BENCHMARK_CODE]
-    third = str(config.get("third_choice", {}).get("code", ""))
-    if third and third not in codes:
-        codes.append(third)
-    return codes
 
 
 def official_close(asof: pd.Timestamp, now: datetime | None = None) -> tuple[bool, str]:
@@ -307,8 +296,12 @@ def run(*, refresh: bool = True, now: datetime | None = None) -> Path:
     config = load_config()
     validate_locked20_fallback_binding(config)
     if refresh:
-        require_calendar_coverage(now)
-        refresh_history(config)
+        expected_close = require_calendar_coverage(now)
+        try:
+            refresh_history(config)
+        except RuntimeError as error:
+            raise RuntimeError(f"目标收盘 {expected_close}：{error}") from error
+        require_quote_coverage(config, expected_close)
     ohlc = load_ohlc(config, end=None, adjustment="qfq")
     raw_ohlc = load_ohlc(config, end=None, adjustment="none")
     action_path = ROOT / "corporate_actions.json"
