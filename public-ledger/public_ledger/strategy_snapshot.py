@@ -333,6 +333,7 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
 
     from config import display_names, load_config, validate_locked20_fallback_binding
     from core.corporate_actions import load_corporate_actions
+    from core.rules import next_scheduled_review_date
     from strategy import (
         REFERENCE_SIGNAL_CUTOVER,
         load_ohlc,
@@ -425,6 +426,11 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
          "action": instruction["action"], "code": code, "name": names.get(code, "") if code else None},
         positions, float(equity.attrs["cash_end"]), raw_ohlc["close"].loc[asof], names, config["costs"],
     )
+    if asof_day >= REFERENCE_SIGNAL_CUTOVER:
+        plan["next_primary_review_date"] = next_scheduled_review_date(
+            close.loc[config["window"]["start"]:asof].index,
+            int(config["locked_daily"]["rebalance_days"]),
+        )
     snapshot = {
         "account": {
             "name": "Public Ledger",
@@ -474,6 +480,11 @@ def write_snapshot(
     if history_path is not None or existing:
         validate_snapshot_history(existing, launch_date=launch_day)
     snapshot = build_snapshot(launch_date=launch_day)
+    if existing and snapshot["account"]["as_of"] == existing[-1]["account"]["as_of"]:
+        plan = snapshot.get("next_instruction")
+        published_plan = existing[-1].get("next_instruction")
+        if isinstance(plan, dict) and isinstance(published_plan, dict) and "next_primary_review_date" not in published_plan:
+            plan.pop("next_primary_review_date", None)
     rows = append_snapshot(existing, snapshot, launch_date=launch_day)
     if rows == existing and (history_path is None or history_path.resolve() == target.resolve()):
         return target

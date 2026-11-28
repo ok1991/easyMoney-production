@@ -162,8 +162,12 @@ def validate_public_payload(
         raise RuntimeError("表现区间终点、资产曲线末日与账户日期不一致")
     _equal(Decimal(str(series[-1]["total_equity"])), total_equity, "资产曲线末点与账户总资产")
     plan = payload.get("next_instruction")
-    if isinstance(plan, dict) and "legs" in plan:
-        validate_reference_plan(plan, as_of)
+    if isinstance(plan, dict):
+        review_date = plan.get("next_primary_review_date")
+        if review_date is not None and _day(review_date, "下次定期复核日") <= as_of:
+            raise RuntimeError("下次定期复核日必须晚于账户日期")
+        if "legs" in plan:
+            validate_reference_plan(plan, as_of)
 
 
 def validate_reference_plan(plan: dict[str, Any], as_of: str) -> None:

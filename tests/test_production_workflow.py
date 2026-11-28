@@ -24,25 +24,17 @@ class ProductionWorkflowTest(unittest.TestCase):
         self.assertIsNotNone(match, f"缺少 workflow step: {name}")
         return match.group("body")
 
-    def test_schedule_is_beijing_1630_and_refreshes_data(self) -> None:
+    def test_schedule_and_manual_use_one_refresh_step(self) -> None:
         self.assertIn('cron: "30 8 * * 1-5"', self.text)
-        step = self._step("Refresh market data (scheduled)")
-        self.assertIn("github.event_name == 'schedule'", step)
-        self.assertRegex(step, r"(?m)^        run: python run\.py\s*$")
-        self.assertNotIn("--no-refresh", step)
-
-    def test_manual_no_refresh_requires_explicit_true(self) -> None:
-        refresh = self._step("Refresh market data (manual)")
-        self.assertIn("workflow_dispatch", refresh)
-        self.assertIn("inputs.no_refresh != true", refresh)
-        self.assertNotIn("--no-refresh", refresh)
-
-        cached = self._step("Recalculate from cache (manual)")
-        self.assertIn("inputs.no_refresh == true", cached)
-        self.assertRegex(
-            cached,
-            r"(?m)^        run: python run\.py --no-refresh\s*$",
-        )
+        self.assertRegex(self.text, r"(?m)^  workflow_dispatch:\s*$")
+        self.assertNotIn("no_refresh", self.text)
+        self.assertNotIn("--no-refresh", self.text)
+        refresh = self._step("Refresh market data")
+        self.assertNotRegex(refresh, r"(?m)^\s*if:")
+        self.assertIn("working-directory: Strategy3", refresh)
+        command = r"(?m)^        run: python run\.py$"
+        self.assertRegex(refresh, command)
+        self.assertEqual(len(re.findall(command, self.text)), 1)
 
     def test_publish_scope_is_only_the_public_snapshot(self) -> None:
         publish = self._step("Publish public snapshot only")

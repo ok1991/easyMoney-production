@@ -21,6 +21,23 @@ def _rebalance_step(rebalance_days: int) -> int:
     return int(rebalance_days)
 
 
+def next_scheduled_review_date(sessions: pd.DatetimeIndex, rebalance_days: int) -> str | None:
+    """Project the next signal close for a schedule anchored at the first opening session."""
+    from core.trading_calendar import UnverifiedCalendarYearError, next_session
+
+    step = _rebalance_step(rebalance_days)
+    if sessions.empty:
+        return None
+    remaining_sessions = step - len(sessions) % step
+    review_date = sessions[-1].date().isoformat()
+    try:
+        for _ in range(remaining_sessions):
+            review_date = next_session(review_date)
+    except UnverifiedCalendarYearError:
+        return None
+    return review_date
+
+
 def persist_mask(eligible: pd.DataFrame, days: int) -> pd.DataFrame:
     if days <= 1:
         return eligible

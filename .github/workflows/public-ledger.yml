@@ -4,11 +4,6 @@ on:
   schedule:
     - cron: "30 8 * * 1-5"
   workflow_dispatch:
-    inputs:
-      no_refresh:
-        description: "使用已有缓存，只复算"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -51,19 +46,8 @@ jobs:
           python -m unittest discover -s tests -v
           python -m compileall -q Strategy3 public-ledger tests
 
-      - name: Refresh market data (scheduled)
-        if: ${{ github.event_name == 'schedule' }}
+      - name: Refresh market data
         run: python run.py
-        working-directory: Strategy3
-
-      - name: Refresh market data (manual)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.no_refresh != true }}
-        run: python run.py
-        working-directory: Strategy3
-
-      - name: Recalculate from cache (manual)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.no_refresh == true }}
-        run: python run.py --no-refresh
         working-directory: Strategy3
 
       - name: Detect raw/qfq adjustment candidates

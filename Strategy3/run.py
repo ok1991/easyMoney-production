@@ -16,6 +16,7 @@ import pandas as pd
 from config import locked20_fallback_fingerprint, load_config, universe_codes, validate_locked20_fallback_binding
 from core.fetch import update_history
 from core.corporate_actions import load_corporate_actions
+from core.trading_calendar import require_calendar_coverage
 from db import connect, load_latest, save_run
 from report import write_index
 from strategy import (
@@ -306,6 +307,7 @@ def run(*, refresh: bool = True, now: datetime | None = None) -> Path:
     config = load_config()
     validate_locked20_fallback_binding(config)
     if refresh:
+        require_calendar_coverage(now)
         refresh_history(config)
     ohlc = load_ohlc(config, end=None, adjustment="qfq")
     raw_ohlc = load_ohlc(config, end=None, adjustment="none")

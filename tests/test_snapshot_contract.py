@@ -96,6 +96,23 @@ class SnapshotContractTest(unittest.TestCase):
             self.assertEqual(read_snapshots(target), [*rows, latest])
             self.assertEqual(history.read_bytes(), before_history)
 
+    def test_same_day_retry_does_not_backfill_review_date(self) -> None:
+        current = self._day("2026-11-02")
+        current["next_instruction"] = {"signal_date": "2026-11-02", "execute_date": "2026-11-03", "action": "HOLD"}
+        candidate = copy.deepcopy(current)
+        candidate["next_instruction"]["next_primary_review_date"] = "2026-11-18"
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "history.jsonl"
+            target.write_text(json.dumps(current) + "\n", encoding="utf-8")
+            before = target.read_bytes()
+            with patch("public_ledger.strategy_snapshot.build_snapshot", return_value=candidate):
+                write_snapshot(target)
+                self.assertEqual(target.read_bytes(), before)
+                candidate["next_instruction"].update(action="SELL", next_primary_review_date="2026-11-18")
+                with self.assertRaisesRegex(RuntimeError, "同日快照"):
+                    write_snapshot(target)
+                self.assertEqual(target.read_bytes(), before)
+
     def test_missing_published_history_does_not_reset_or_write_output(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

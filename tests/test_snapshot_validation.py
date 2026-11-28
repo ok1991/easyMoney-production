@@ -27,6 +27,16 @@ class SnapshotValidationTest(unittest.TestCase):
         validate_snapshot_history(self.rows)
         validate_public_payload(bootstrap_snapshot())
 
+    def test_optional_primary_review_date_must_be_a_future_date(self) -> None:
+        plan = self.latest["next_instruction"]
+        for date in (None, "2026-11-18"):
+            plan["next_primary_review_date"] = date
+            validate_public_payload(self.latest)
+        for date in ("2026-10-28", "2026-10-27", "2026-11-31", "20261118", 20261118):
+            plan["next_primary_review_date"] = date
+            with self.subTest(date=date), self.assertRaisesRegex(RuntimeError, "下次定期复核日"):
+                validate_public_payload(self.latest)
+
     def test_invalid_fill_values_are_rejected(self) -> None:
         cases = (
             ("quantity", True, "正整数"), ("quantity", 1.5, "正整数"),
