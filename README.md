@@ -11,14 +11,16 @@ Cloudflare Pages 仅从 `easyMoney` 构建静态站点，不参与数据更新�
 - `public-ledger/public_ledger/`：公开快照构建与契约校验代码。
 - `public-ledger/state/public-snapshots.jsonl`：`2026-10-25` 启动快照。
 - `.github/workflows/public-ledger.yml`：工作日定时任务与手动触发入口。
+- `ops/public-ledger-scheduler/`：独立的 Cloudflare Worker 定时触发器，需单独部署。
 
 不包含 `Strategy3/data/`、`Strategy3/state/`、SQLite、备份、`.env`、日志、
 本机路径或 `easyMoney` 的静态站点代码。
 
 ## 每日流程
 
-定时任务安排在北京时间周一至周五 16:30，交易所休市的工作日也在排程内。
-GitHub Actions 的手动和定时运行走同一流程：
+目标是在北京时间周一至周五 18:00 左右发布。Cloudflare Worker 启用后在
+17:52 请求 GitHub Actions 启动；GitHub 自带排程在 18:13 作为兜底，仍可能延迟。
+周一至周五的交易所休市日也在排程内。两种定时触发和网页手动运行走同一流程：
 
 1. 检出生产代码和展示仓库，安装 Python 依赖，运行生产端测试和语法检查。
 2. 在 `Strategy3/` 运行 `python run.py`。刷新腾讯行情前，按北京时间 15:05
@@ -31,6 +33,22 @@ GitHub Actions 的手动和定时运行走同一流程：
 
 网页上的手动运行入口不提供「只复算」选项。仅在本地且已有行情缓存时，才可在
 `Strategy3/` 运行 `python run.py --no-refresh` 跳过下载；仍需满足收盘和交易日要求。
+
+## 启用独立定时器
+
+若要避开 [GitHub 定时事件延迟](https://docs.github.com/en/actions/writing-workflows/choosing-when-your-workflow-runs/events-that-trigger-workflows#schedule)，
+在 `ops/public-ledger-scheduler/` 用已登录 Cloudflare 的 Wrangler 部署 Worker：
+
+```powershell
+wrangler deploy
+wrangler secret put GITHUB_ACTIONS_TOKEN
+```
+
+为 Worker 单独创建细粒度 GitHub 令牌，只授权 `ok1991/easyMoney-production` 的
+`Actions: Read and write`，在第二条命令的交互提示中录入。不要复用写部署密钥，也不要
+将令牌写入配置或提交仓库。Worker 不开放公网地址，只请求运行 `main` 上的现有工作流。
+启用前只有 GitHub 兜底排程；启用后若两路都运行，同日同内容也不会重复发布。
+实际站点更新还取决于 GitHub 运行与 Cloudflare Pages 构建完成时间。
 
 ## 历史保护与财务校验
 
@@ -115,6 +133,7 @@ workflow。生产端读取并校验台账，将确认事件传给 raw 价格回�
 python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 python -m compileall -q Strategy3 public-ledger tests
+node --test tests/test_public_ledger_scheduler.mjs
 ```
 
 完整刷新会访问腾讯行情接口并在被 `.gitignore` 排除的

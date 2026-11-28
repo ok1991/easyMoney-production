@@ -2,7 +2,7 @@ name: public-ledger-production
 
 on:
   schedule:
-    - cron: "30 8 * * 1-5"
+    - cron: "13 10 * * 1-5"
   workflow_dispatch:
 
 permissions:
@@ -45,6 +45,7 @@ jobs:
         run: |
           python -m unittest discover -s tests -v
           python -m compileall -q Strategy3 public-ledger tests
+          node --test tests/test_public_ledger_scheduler.mjs
 
       - name: Refresh market data
         run: python run.py

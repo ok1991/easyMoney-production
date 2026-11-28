@@ -25,7 +25,7 @@ class ProductionWorkflowTest(unittest.TestCase):
         return match.group("body")
 
     def test_schedule_and_manual_use_one_refresh_step(self) -> None:
-        self.assertIn('cron: "30 8 * * 1-5"', self.text)
+        self.assertIn('cron: "13 10 * * 1-5"', self.text)
         self.assertRegex(self.text, r"(?m)^  workflow_dispatch:\s*$")
         self.assertNotIn("no_refresh", self.text)
         self.assertNotIn("--no-refresh", self.text)
