@@ -18,8 +18,8 @@ Cloudflare Pages 仅从 `easyMoney` 构建静态站点，不参与数据更新�
 
 ## 每日流程
 
-目标是在北京时间周一至周五 18:00 左右发布。Cloudflare Worker 启用后在
-17:52 请求 GitHub Actions 启动；GitHub 自带排程在 18:13 作为兜底，仍可能延迟。
+Cloudflare Worker 在北京时间周一至周五 18:52 请求 GitHub Actions 启动。
+GitHub 自带排程仍为 18:13，可能先于 Cloudflare 启动，也可能延迟。
 周一至周五的交易所休市日也在排程内。两种定时触发和网页手动运行走同一流程：
 
 1. 检出生产代码和展示仓库，安装 Python 依赖，运行生产端测试和语法检查。
@@ -49,6 +49,9 @@ wrangler secret put GITHUB_ACTIONS_TOKEN
 将令牌写入配置或提交仓库。Worker 不开放公网地址，只请求运行 `main` 上的现有工作流。
 启用前只有 GitHub 兜底排程；启用后若两路都运行，同日同内容也不会重复发布。
 实际站点更新还取决于 GitHub 运行与 Cloudflare Pages 构建完成时间。
+
+仅调整时间时，在 `wrangler.toml` 中按 UTC 修改 `crons`，再运行
+`wrangler triggers deploy --config wrangler.toml`，无需重新录入令牌。
 
 ## 历史保护与财务校验
 

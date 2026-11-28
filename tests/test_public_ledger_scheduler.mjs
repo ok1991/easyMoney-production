@@ -4,10 +4,10 @@ import { test } from "node:test";
 
 import worker from "../ops/public-ledger-scheduler/worker.mjs";
 
-test("configures the weekday 17:52 Beijing trigger without a public route", async () => {
+test("configures the weekday 18:52 Beijing trigger without a public route", async () => {
   const configPath = new URL("../ops/public-ledger-scheduler/wrangler.toml", import.meta.url);
   const config = await readFile(configPath, "utf8");
-  assert.match(config, /^crons = \["52 9 \* \* MON-FRI"\]$/m);
+  assert.match(config, /^crons = \["52 10 \* \* MON-FRI"\]$/m);
   assert.match(config, /^workers_dev = false$/m);
   assert.match(config, /^preview_urls = false$/m);
   assert.equal(worker.fetch, undefined);
