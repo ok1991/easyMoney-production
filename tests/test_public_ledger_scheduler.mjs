@@ -39,7 +39,7 @@ test("dispatches production on main with the automatic source marker", async (co
   const [url, options] = request.mock.calls[0].arguments;
   assert.equal(url, "https://api.github.com/repos/ok1991/easyMoney-production/actions/workflows/public-ledger.yml/dispatches");
   assert.equal(options.method, "POST");
-  assert.equal(options.redirect, "error");
+  assert.equal(options.redirect, "manual");
   assert.equal(options.headers.Authorization, `Bearer ${token}`);
   assert.deepEqual(JSON.parse(options.body), { ref: "main", inputs: { source: "cloudflare" } });
 });
@@ -57,6 +57,16 @@ test("reports GitHub rejection without leaking the credential or response body",
   });
 });
 
+test("rejects GitHub redirects without sending credentials to the redirect destination", async (context) => {
+  const request = context.mock.method(globalThis, "fetch", async () => new Response(null, {
+    status: 307, headers: { Location: "https://redirect.example/dispatch" }
+  }));
+  await assert.rejects(worker.scheduled({ cron: dispatchCron }, { GITHUB_ACTIONS_TOKEN: token }), {
+    message: "GitHub workflow dispatch was redirected (HTTP 307)"
+  });
+  assert.equal(request.mock.callCount(), 1);
+});
+
 test("freshness check only reads the published site without cache or credentials", async (context) => {
   const { result, requests, reminders } = await checkSite(context, "2026-11-30T11:55:00Z", async () => snapshot("2026-11-30"));
   assert.deepEqual(result, {
@@ -68,8 +78,18 @@ test("freshness check only reads the published site without cache or credentials
   const [url, options] = requests[0].arguments;
   assert.equal(url, "https://etf.imlam.com/data/public-snapshot.json");
   assert.equal(options.cache, "no-store");
+  assert.equal(options.redirect, "manual");
   assert.equal(options.method, undefined);
   assert.equal(options.headers, undefined);
+});
+
+test("freshness check logs website redirects without following them", async (context) => {
+  const { result, requests } = await checkSite(context, "2026-11-30T11:55:00Z", async () => new Response(null, {
+    status: 302, headers: { Location: "https://redirect.example/snapshot.json" }
+  }));
+  assert.equal(result.status, "site_unreachable");
+  assert.equal(result.reason, "快照地址返回重定向 (HTTP 302)");
+  assert.equal(requests.length, 1);
 });
 
 test("a stale snapshot only logs the expected and actual dates", async (context) => {

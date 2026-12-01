@@ -16,7 +16,7 @@ async function dispatch(token) {
 
   const response = await fetch(dispatchUrl, {
     method: "POST",
-    redirect: "error",
+    redirect: "manual",
     headers: {
       Accept: "application/vnd.github+json",
       Authorization: `Bearer ${token}`,
@@ -27,6 +27,9 @@ async function dispatch(token) {
     body: JSON.stringify({ ref: "main", inputs: { source: "cloudflare" } })
   });
 
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error(`GitHub workflow dispatch was redirected (HTTP ${response.status})`);
+  }
   if (!response.ok) {
     throw new Error(`GitHub workflow dispatch failed (HTTP ${response.status})`);
   }
@@ -99,11 +102,15 @@ async function checkFreshness(scheduledTime) {
   try {
     response = await fetch(snapshotUrl, {
       cache: "no-store",
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(10_000)
     });
-  } catch {
-    report("site_unreachable", { reason: "网站请求失败或超时" });
+  } catch (error) {
+    report("site_unreachable", { reason: `网站请求失败或超时: ${error.message}` });
+    return;
+  }
+  if (response.status >= 300 && response.status < 400) {
+    report("site_unreachable", { reason: `快照地址返回重定向 (HTTP ${response.status})` });
     return;
   }
   if (!response.ok) {
