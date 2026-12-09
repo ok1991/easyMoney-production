@@ -59,25 +59,25 @@ jobs:
         if: steps.gate.outputs.publish == 'true'
         run: |
           python -m unittest discover -s tests -v
-          python -m compileall -q Strategy3 public-ledger tests
+          python -m compileall -q Strategy4 public-ledger tests
           node --test tests/test_public_ledger_scheduler.mjs
 
       - name: Refresh market data
         if: steps.gate.outputs.publish == 'true'
         run: python run.py
-        working-directory: Strategy3
+        working-directory: Strategy4
 
       - name: Detect raw/qfq adjustment candidates
         if: steps.gate.outputs.publish == 'true'
         run: python detect_actions.py
-        working-directory: Strategy3
+        working-directory: Strategy4
 
       - name: Upload adjustment candidates for manual review
         if: steps.gate.outputs.publish == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: corporate-action-candidates-${{ github.run_id }}
-          path: Strategy3/state/corporate-action-candidates.json
+          path: Strategy4/state/corporate-action-candidates.json
           if-no-files-found: error
           retention-days: 30
 

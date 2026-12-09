@@ -5,7 +5,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from Strategy3.core.trading_calendar import require_calendar_coverage
+from Strategy4.core.trading_calendar import require_calendar_coverage
 
 from .snapshot_store import read_snapshots
 from .snapshot_validation import validate_snapshot_history

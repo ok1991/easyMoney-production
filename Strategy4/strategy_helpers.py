@@ -1,4 +1,4 @@
-"""Strategy3 helper rules for both child strategies."""
+"""Strategy4 helper rules for both child strategies."""
 
 from __future__ import annotations
 

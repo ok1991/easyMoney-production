@@ -1,0 +1,88 @@
+{
+  "id": "strategy4_held_stretch_guard_v3",
+  "status": "execution_only",
+  "live": false,
+  "registered_at": "2026-12-07T00:00:00+08:00",
+  "updated_at": "2026-12-09T00:00:00+08:00",
+  "purpose": "独立执行端：在原策略同一代码续持时，按D-1收盘的既有拉伸边界把目标权重按层临时降低（主仓25%、兜底25%），条件解除恢复。",
+  "source": {
+    "config": "config.yaml",
+    "entrypoint": "run.py",
+    "database": "state/strategy4.sqlite",
+    "report": "index.html"
+  },
+  "window": {
+    "start": "2022-01-01",
+    "lock_end": "2026-09-18",
+    "extended_end": "2026-12-04"
+  },
+  "config_fingerprint": "406eab1941d71bae",
+  "universe": [
+    "159206",
+    "159259",
+    "159326",
+    "159667",
+    "159755",
+    "159869",
+    "513120",
+    "515790",
+    "515880",
+    "516150",
+    "562950",
+    "588170",
+    "513090"
+  ],
+  "boundaries": {
+    "main_ma": 60,
+    "main_max_stretch": 0.3,
+    "bank_ma": 20,
+    "bank_max_stretch": 0.05,
+    "layer_reduce_factors": {
+      "primary": 0.25,
+      "third": 0.25
+    },
+    "layers": [
+      "primary",
+      "third"
+    ]
+  },
+  "rules": {
+    "execution": "D开盘执行；只用D-1有效收盘和D-1收盘实持，开盘价只用于撮合与整手数量。",
+    "eligibility": "D-1收盘实持该代码；D原目标同码续持；层级为主策略或兜底策略；无原MA20/换码/清仓优先。",
+    "main": "D-1收盘 / MA60 - 1 > 0.30（严格大于）。",
+    "bank": "D-1收盘 > MA20 * 1.05（严格大于）。",
+    "boundary_or_missing": "等于边界、缺收盘、缺均线或历史不足均不触发，并记录原因。",
+    "weight": "触发时按层乘系数：主策略×0.25、兜底策略×0.25；解除恢复原权重；同一状态不每日重复再平衡。",
+    "new_entry": "新买/换码仍用原权重，保护不拦截。",
+    "priority": "原MA20卖出、601988退出、换码和清旧仓优先；不可同日回买。",
+    "fallback": "2号补位层不适用新保护。",
+    "accounting": "单一账户、最多单持、100股/份整手、现金约束、原佣金和滑点；以实际撮合成交为持仓，不把目标当实持。"
+  },
+  "reference": {
+    "extended_normal_end_equity": 337311.585205,
+    "extended_normal_fills": 132,
+    "extended_normal_max_drawdown": -0.11490029710111171,
+    "first_difference": {
+      "date": "2022-03-31",
+      "code": "601988",
+      "side": "sell",
+      "shares": 3900,
+      "price": 2.06
+    },
+    "first_primary_reduce": {
+      "date": "2023-04-03",
+      "code": "159869",
+      "side": "sell",
+      "shares": 7800,
+      "price": 1.206,
+      "weight": 0.25
+    }
+  },
+  "notes": [
+    "v2：主仓保护减仓系数由 0.5 调整为 0.25，兜底策略保持 0.5；指令与页面按层动态显示。",
+    "v3：用户确认 B（C2_P0keep_plus_I6）落地；删除死参数 min_amount/amount_window/target_vol/breadth_denom 与 third_choice.trend_fast/trend_slow，601988 买入条件精简为站上 MA20、当日上涨、5% 拉伸内；兜底保护系数由 0.50 调整为 0.25。",
+    "历史模型回放，不是实盘、前向样本或券商成交。",
+    "不接券商、不启用调度；state 和 index.html 均在本目录内独立生成。",
+    "冻结前复权行情随目录提供，支持 --no-refresh 离线复跑。"
+  ]
+}

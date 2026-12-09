@@ -1,4 +1,4 @@
-"""Strategy3 两个子策略计算：只读本目录 config.yaml，不导入其它执行端。"""
+"""Strategy4 两个子策略计算：只读本目录 config.yaml，不导入其它执行端。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from config import (
+    cache_dir_path,
     display_names,
     load_config,
     locked20_fallback_fingerprint,
@@ -20,6 +21,9 @@ from core.rules import _pick, blocked_signal, consecutive_true, exit_broken, ma2
 
 
 ROOT = Path(__file__).resolve().parent
+
+# 只在未来明确切换连续信号，不重写此前按上线日起算的已发布账户路径。
+REFERENCE_SIGNAL_CUTOVER = "2026-11-02"
 
 
 def _rolling_mean(panel: pd.DataFrame, window: int) -> pd.DataFrame:
@@ -41,7 +45,7 @@ def load_ohlc(
     cfg = config or load_config()
     if adjustment not in {"qfq", "none"}:
         raise ValueError("adjustment 只允许 qfq/none")
-    cache_dir = ROOT / cfg["data"]["cache_dir"]
+    cache_dir = cache_dir_path(cfg)
     start = str(cfg["data"]["start_date"])
     start = f"{start[:4]}-{start[4:6]}-{start[6:]}" if len(start) == 8 else start
     fields = {name: {} for name in ["open", "high", "low", "close", "volume", "amount"]}
@@ -88,12 +92,10 @@ def _third_choice_status(close: pd.DataFrame, code: str, rules: dict, *, start: 
     dates = pd.DatetimeIndex(prices.index)
     required_start = start - pd.offsets.BDay(240)
     if len(dates) == 0 or dates[0] > required_start:
-        raise ValueError(f"{code} 兜底策略行情缺少120日均线预热: 需要不晚于{required_start.date()}")
+        raise ValueError(f"{code} 兜底策略行情缺少均线预热: 需要不晚于{required_start.date()}")
     if dates[-1] < end:
         raise ValueError(f"{code} 兜底策略行情未覆盖评估截止日 {end.date()}")
     ma20 = prices.rolling(int(rules["ma_exit"]), min_periods=int(rules["ma_exit"])).mean()
-    ma60 = prices.rolling(int(rules["trend_fast"]), min_periods=int(rules["trend_fast"])).mean()
-    ma120 = prices.rolling(int(rules["trend_slow"]), min_periods=int(rules["trend_slow"])).mean()
     momentum_days = int(rules.get("momentum_days", 0))
     momentum_ok = prices.gt(prices.shift(momentum_days)) if momentum_days > 0 else pd.Series(True, index=dates)
     entry_factor = str(rules.get("factor_replacement") or "当日上涨")
@@ -122,14 +124,7 @@ def _third_choice_status(close: pd.DataFrame, code: str, rules: dict, *, start: 
         entry_stretch = prices.le(ma20 * (1.0 + stretch_max))
     else:
         entry_stretch = pd.Series(True, index=dates)
-    ready = (
-        prices.ge(ma20)
-        & prices.ge(ma60)
-        & prices.ge(ma120)
-        & entry_confirm
-        & momentum_ok
-        & entry_stretch
-    )
+    ready = prices.ge(ma20) & entry_confirm & momentum_ok & entry_stretch
     broken = prices.lt(ma20 * (1.0 - float(rules["ma_exit_buffer"])))
     exit_factor = str(rules.get("factor_replacement") or "连续2日收盘低于MA20缓冲线")
     if exit_factor == "无自体退出":
@@ -287,17 +282,15 @@ def _build_locked_inputs(close: pd.DataFrame, amount: pd.DataFrame, rules: dict)
     """locked_daily 子策略指标；全部只用截至当日的横截面数据。"""
     if close.index.has_duplicates or close.columns.has_duplicates:
         raise ValueError("收盘面板日期和代码必须唯一")
-    amount = amount.reindex_like(close)
     daily = close.pct_change(fill_method=None)
     ma20 = _rolling_mean(close, int(rules["ma_exit"]))
     ma60 = _rolling_mean(close, int(rules["trend_fast"]))
     ma120 = _rolling_mean(close, int(rules["trend_slow"]))
     history = close.notna().cumsum()
-    liquid = _rolling_mean(amount, int(rules["amount_window"])) >= float(rules["min_amount"])
     trend60 = close.gt(close.shift(int(rules["trend_fast"]))) & close.gt(ma60)
     trend120 = close.gt(close.shift(int(rules["trend_slow"]))) & close.gt(ma120)
     above20 = close.gt(ma20)
-    raw_eligible = (history.ge(int(rules["min_history"]))) & liquid & trend60 & trend120 & above20
+    raw_eligible = (history.ge(int(rules["min_history"]))) & trend60 & trend120 & above20
     eligible = persist_mask(raw_eligible.fillna(False), int(rules["persist_days"]))
     trend_streak = consecutive_true(raw_eligible.fillna(False))
     stretch = close / ma60 - 1.0
@@ -313,11 +306,8 @@ def _build_locked_inputs(close: pd.DataFrame, amount: pd.DataFrame, rules: dict)
         score = close / close.shift(120) - 1.0
     else:
         score = mean_ret / vol.replace(0.0, np.nan)
-    ann_vol = vol * np.sqrt(252.0)
     entry_vol = daily.rolling(60, min_periods=60).std() * np.sqrt(252.0)
-    vol_size = (float(rules["target_vol"]) / ann_vol).where(ann_vol > 0, 0.0).clip(lower=0.0, upper=1.0)
-    breadth = (trend120.fillna(False).sum(axis=1) / float(rules["breadth_denom"])).clip(lower=0.0, upper=1.0)
-    size = vol_size.mul(breadth, axis=0).clip(lower=0.0, upper=1.0)
+    size = pd.DataFrame(1.0, index=close.index, columns=close.columns)
     return {
         "eligible": eligible,
         "score": score,
@@ -555,12 +545,11 @@ def _make_fallback_target(
             third_tail_exit_pending = True
         if mode == "third":
             third_peak_close = max(third_peak_close, float(close.at[date, third_code]))
-        if mode == "primary" and broken and fallback_signal:
-            current, mode = fallback_signal, "fallback"
-            broken = False
         pending_sell = current if broken else None
         third_pending_sell = current if third_exit else None
-        if mode == "primary" and broken and date not in primary_schedule_dates:
+        # 主仓收盘破位即视为一次明确退出：当日仍记录旧主仓并排队次开卖出，
+        # 次日起按 2 号/第三层/现金的既有优先级重新决定目标。
+        if mode == "primary" and broken:
             primary_position = None
         decisions.append(
             {
@@ -600,6 +589,89 @@ def _make_fallback_target(
     execution_target.attrs["snapshots"] = snapshots
     execution_target.attrs["mode_by_date"] = mode_by_date
     return execution_target
+
+
+def _fallback_exit_rule(close: pd.DataFrame, config: dict, signal: pd.DataFrame):
+    """原策略退出优先：主策略用MA20缓冲，兜底策略用自身预登记退出。"""
+    core_close = close.loc[:, universe_codes(config)]
+    primary_exit = ma20_exit(
+        core_close,
+        _rolling_mean(core_close, int(config["locked_daily"]["ma_exit"])),
+        exit_buffer=float(config["locked_daily"]["ma_exit_buffer"]),
+    )
+    mode_by_date = signal.attrs["mode_by_date"]
+    snapshots_by_date = {row["date"]: row for row in signal.attrs.get("snapshots") or []}
+
+    def close_exit_for_priority(position: int, quantity: np.ndarray, entry: np.ndarray) -> dict[int, str]:
+        date = close.index[position]
+        key = str(date.date())
+        mode = mode_by_date.get(key)
+        # 只有主策略套用MA20缓冲；兜底策略用自身预登记退出；2号由目标状态机退出。
+        if mode == "primary":
+            return primary_exit(position, quantity, entry)
+        if mode != "third":
+            return {}
+        snapshot = snapshots_by_date.get(key) or {}
+        if not snapshot.get("third_exit"):
+            return {}
+        code = str(config["third_choice"]["code"])
+        column = int(close.columns.get_loc(code))
+        return {column: str(snapshot.get("third_exit_reason") or "third_exit")} if quantity[column] > 0 else {}
+
+    return close_exit_for_priority
+
+
+def _execute_fallback_target(
+    ohlc: dict[str, pd.DataFrame],
+    config: dict,
+    signal: pd.DataFrame,
+    *,
+    allow_add: bool = False,
+    allow_trim: bool = False,
+    rebalance_dates: pd.DatetimeIndex | None = None,
+    start_date: str | None = None,
+    signal_close: pd.DataFrame | None = None,
+    corporate_actions=(),
+    price_basis: str = "unspecified",
+):
+    """用同一个撮合引擎执行原目标或保护后的有效目标。
+
+    信号来自 qfq 面板，撮合与估值必须使用 raw 面板和公司行动台账；
+    否则复权价会在分红/拆分处重复调整。
+    """
+    close = ohlc["close"]
+    costs = config["costs"]
+    if signal_close is not None:
+        # close_exit_rule 按位置取前收；索引错位会静默套用错误标的的退出规则。
+        if not signal_close.index.equals(close.index) or not signal_close.columns.equals(close.columns):
+            raise AssertionError("signal_close 与撮合行情日期或代码不一致")
+    if rebalance_dates is None:
+        rebalance_dates = pd.to_datetime(signal.attrs["rebalance_dates"])
+    equity, trades = run_backtest(
+        ohlc,
+        signal,
+        initial_capital=float(costs["initial_capital"]),
+        lot_size=int(costs["lot_size"]),
+        commission_pct=float(costs["commission_pct"]),
+        slippage_pct=float(costs.get("slippage_pct", 0.0)),
+        min_commission=float(costs.get("min_commission", 0.0)),
+        rebalance_days=1,
+        rebalance_execution="next_open",
+        rebalance_dates=rebalance_dates,
+        max_weight_per_code=1.0,
+        max_positions=1,
+        allow_add=allow_add,
+        allow_trim=allow_trim,
+        atr_stop_mult=None,
+        trail_mult=None,
+        drawdown_brake=None,
+        breakeven_arm=None,
+        start_date=start_date or config["window"]["start"],
+        close_exit_rule=_fallback_exit_rule(signal_close if signal_close is not None else close, config, signal),
+        corporate_actions=corporate_actions,
+        price_basis=price_basis,
+    )
+    return equity, trades
 
 
 def run_locked20_fallback(
@@ -662,52 +734,11 @@ def run_locked20_fallback(
     )
     # 回测结果从正式窗口末尾截断，避免完整行情面板把end后的日期继续纳入回测。
     signal = signal.loc[:actual_end]
-    costs = config["costs"]
-    core_close = close.loc[:, universe_codes(config)]
-    primary_exit = ma20_exit(
-        core_close,
-        _rolling_mean(core_close, int(config["locked_daily"]["ma_exit"])),
-        exit_buffer=float(config["locked_daily"]["ma_exit_buffer"]),
-    )
-    mode_by_date = signal.attrs["mode_by_date"]
-
-    def close_exit_for_priority(position: int, quantity: np.ndarray, entry: np.ndarray) -> dict[int, str]:
-        date = close.index[position]
-        key = str(date.date())
-        mode = mode_by_date.get(key)
-        # 只有主策略套用MA20缓冲；兜底策略用自身预登记退出；2号由目标状态机退出。
-        if mode == "primary":
-            return primary_exit(position, quantity, entry)
-        if mode != "third":
-            return {}
-        snapshot = next(row for row in signal.attrs["snapshots"] if row["date"] == key)
-        if not snapshot.get("third_exit"):
-            return {}
-        code = str(config["third_choice"]["code"])
-        column = int(close.columns.get_loc(code))
-        return {column: str(snapshot.get("third_exit_reason") or "third_exit")} if quantity[column] > 0 else {}
-
-    equity, trades = run_backtest(
+    equity, trades = _execute_fallback_target(
         execution,
+        config,
         signal,
-        initial_capital=float(costs["initial_capital"]),
-        lot_size=int(costs["lot_size"]),
-        commission_pct=float(costs["commission_pct"]),
-        slippage_pct=float(costs.get("slippage_pct", 0.0)),
-        min_commission=float(costs.get("min_commission", 0.0)),
-        rebalance_days=1,
-        rebalance_execution="next_open",
-        rebalance_dates=pd.to_datetime(signal.attrs["rebalance_dates"]),
-        max_weight_per_code=1.0,
-        max_positions=1,
-        allow_add=False,
-        allow_trim=False,
-        atr_stop_mult=None,
-        trail_mult=None,
-        drawdown_brake=None,
-        breakeven_arm=None,
-        start_date=start,
-        close_exit_rule=close_exit_for_priority,
+        signal_close=close,
         corporate_actions=corporate_actions,
         price_basis="raw" if (corporate_actions or execution_ohlc is not None) else "unspecified",
     )
@@ -741,14 +772,17 @@ def make_locked20_fallback_instruction(
     from core.trading_calendar import next_session
 
     evaluation_end = pd.Timestamp(later[0]) if len(later) else pd.Timestamp(next_session(str(asof.date())))
-    if evaluation_end not in close.index:
-        extended_close = pd.concat([close, pd.DataFrame(index=[evaluation_end], columns=close.columns, dtype=float)]).sort_index()
-        extended_amount = pd.concat([amount.reindex_like(close), pd.DataFrame(index=[evaluation_end], columns=close.columns, dtype=float)]).sort_index()
-        signal = make_target(extended_close, extended_amount, start, evaluation_end, config)
-        snapshots = signal.attrs.get("snapshots") or []
-
     next_key = str(evaluation_end.date())
     snap_next = next((row for row in snapshots if row["date"] == next_key), None)
+    if snap_next is None:
+        # 没有现成的下一交易日状态时，只用 asof 及之前的数据外推；
+        # 空行保证不会读到 asof 之后的收盘。
+        empty = pd.DataFrame(index=[evaluation_end], columns=close.columns, dtype=float)
+        extended_close = pd.concat([close.loc[:asof], empty]).sort_index()
+        extended_amount = pd.concat([amount.reindex_like(close).loc[:asof], empty]).sort_index()
+        signal = make_target(extended_close, extended_amount, start, evaluation_end, config)
+        snapshots = signal.attrs.get("snapshots") or []
+        snap_next = next((row for row in snapshots if row["date"] == next_key), None)
     if snap_next is None:
         raise ValueError("locked20 fallback下一交易日状态缺失")
     actual_positions = equity.attrs.get("positions_end") if equity is not None else None
@@ -763,7 +797,13 @@ def make_locked20_fallback_instruction(
     if len(targets) > 1:
         raise ValueError("标准模型下一开盘出现多个目标")
     next_held = str(targets[0]) if targets else None
-    pending_exits = equity.attrs.get("pending_exit_codes", []) if equity is not None else []
+    pending_exits = (
+        dict((equity.attrs.get("exit_queue_end") or {}).get(str(asof.date())) or {})
+        if equity is not None
+        else {}
+    )
+    if held is not None and held in pending_exits:
+        pending_sell = pending_exits[held]
     if next_held in pending_exits or (actual_positions is None and next_held == pending_sell):
         next_held = None
     if next_held and next_held != held:
@@ -807,11 +847,11 @@ def make_locked20_fallback_instruction(
     }
 
 
-# 只在未来明确切换连续信号，不重写此前按上线日起算的已发布账户路径。
-REFERENCE_SIGNAL_CUTOVER = "2026-11-02"
-
-
 def reference_target(close, amount, account_start, end, config):
+    """公开账户口径：上线前按上线日重置，切点后改用连续锚点。
+
+    只替换信号锚点，不重写已发布的 2026-10-25 ~ 2026-11-01 路径。
+    """
     legacy = _make_fallback_target(close, amount, account_start, end, config)
     if pd.Timestamp(end) < pd.Timestamp(REFERENCE_SIGNAL_CUTOVER):
         return legacy
@@ -821,7 +861,13 @@ def reference_target(close, amount, account_start, end, config):
         legacy.attrs[key] = [row for row in legacy.attrs[key] if row["date"] < REFERENCE_SIGNAL_CUTOVER] + [
             row for row in continuous.attrs[key] if row["date"] >= REFERENCE_SIGNAL_CUTOVER
         ]
-    legacy.attrs["mode_by_date"].update({key: mode for key, mode in continuous.attrs["mode_by_date"].items() if key >= REFERENCE_SIGNAL_CUTOVER})
+    legacy.attrs["mode_by_date"].update(
+        {
+            key: mode
+            for key, mode in continuous.attrs["mode_by_date"].items()
+            if key >= REFERENCE_SIGNAL_CUTOVER
+        }
+    )
     return legacy
 
 
@@ -1059,7 +1105,7 @@ def run_strategy(ohlc: dict[str, pd.DataFrame], config: dict, *, end: str | None
     if window.empty:
         raise ValueError("策略窗口没有行情")
     actual_end = window.index[-1]
-    # Strategy3 config nests Strategy2 rules under the child key.
+    # Strategy4 config nests Strategy2 rules under the child key.
     config = {**config, "rules": config["strategy2"]}
     rules = config["rules"]
     signal = make_signal(close, amount, start, actual_end, rules)

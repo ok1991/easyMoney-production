@@ -6,14 +6,14 @@ Cloudflare Pages 仅从 `easyMoney` 构建静态站点，不参与数据更新�
 
 ## 结构
 
-- `Strategy3/`：运行每日策略所需的代码、配置和预登记清单；不提交行情缓存、
-  SQLite 或页面输出。
+- `Strategy4/`：运行每日策略所需的代码、配置、持有期拉伸保护和预登记清单；
+  不提交行情缓存、SQLite 或页面输出。
 - `public-ledger/public_ledger/`：公开快照构建与契约校验代码。
 - `public-ledger/state/public-snapshots.jsonl`：`2026-10-25` 启动快照。
 - `.github/workflows/public-ledger.yml`：工作日定时任务与手动触发入口。
 - `ops/public-ledger-scheduler/`：独立的 Cloudflare Worker 主触发与网站检查，需单独部署。
 
-不包含 `Strategy3/data/`、`Strategy3/state/`、SQLite、备份、`.env`、日志、
+不包含 `Strategy4/data/`、`Strategy4/state/`、SQLite、备份、`.env`、日志、
 本机路径或 `easyMoney` 的静态站点代码。
 
 ## 每日流程
@@ -23,7 +23,7 @@ Cloudflare Pages 仅从 `easyMoney` 构建静态站点，不参与数据更新�
 
 1. 检出生产代码和展示仓库。两路自动运行都检查展示仓库的最近收盘快照，
    已发布就跳过，不安装依赖、不拉行情；手动运行保留 `source` 默认值，始终走完整流程。
-2. 安装依赖并运行生产端测试，在 `Strategy3/` 运行 `python run.py`。刷新前按北京时间
+2. 安装依赖并运行生产端测试，在 `Strategy4/` 运行 `python run.py`。刷新前按北京时间
    15:05 确认最近收盘日及其下一交易日；所需年份未配置则停止。对齐前逐日核对
    原始价、前复权价和基准行情；缺行、日期不一致或与日历冲突都报告标的和日期并停发。
 3. 检测原始行情和前复权行情之间的公司行动候选，上传供人工复核的 Actions 附件。
@@ -33,11 +33,11 @@ Cloudflare Pages 仅从 `easyMoney` 构建静态站点，不参与数据更新�
    仅在 JSONL 有变化时提交 `state/public-snapshots.jsonl`，推送到 `easyMoney/main`。
 
 网页上的手动运行入口不提供「只复算」选项。仅在本地且已有行情缓存时，才可在
-`Strategy3/` 运行 `python run.py --no-refresh` 复算本地报告，不绕过公开快照的发布检查。
+`Strategy4/` 运行 `python run.py --no-refresh` 复算本地报告，不绕过公开快照的发布检查。
 
 ### 交易日历和行情例外
 
-- Python 与 Worker 共用 `Strategy3/core/exchange-calendar.json`。2026 年沿用
+- Python 与 Worker 共用 `Strategy4/core/exchange-calendar.json`。2026 年沿用
   [上交所休市安排](https://www.sse.com.cn/disclosure/dealinstruc/closed/)；2027 年按
   [国务院办公厅放假通知](https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm)
   暂定 **1 月 1–3 日、2 月 5–13 日、4 月 3–5 日、5 月 1–5 日、6 月 9 日、9 月 15 日、10 月 1–7 日**休市（含首尾）。
@@ -46,7 +46,7 @@ Cloudflare Pages 仅从 `easyMoney` 构建静态站点，不参与数据更新�
   正式公告发布后，以交易所安排为准：更新节假日、`status` 与公告来源，重跑测试并重新部署
   Worker。若差异涉及已发布的执行日或预计复核日，先人工核对，不覆盖历史。
   最近收盘日或下一交易日所需年份未配置时停发，不推算其他年份。
-- 缺行情只可用 `Strategy3/quote-coverage-exceptions.json` 中经人工核实的例外解释：
+- 缺行情只可用 `Strategy4/quote-coverage-exceptions.json` 中经人工核实的例外解释：
   写入 `code`、官方公告链接 `source`，以及 `kind: pre_listing` 的 `listed_on`，或
   `kind: suspension` 的 `start`、`end`（含首尾，只限历史全天停牌）。不要从首条行情
   或缺行倒推例外。两套行情仍须同日有数据或同日无数据。最近收盘日不接受缺行情例外，
@@ -105,6 +105,7 @@ python -m public_ledger.strategy_snapshot --history ../deploy/easyMoney/state/pu
 
 当前生产快照以腾讯前复权行情生成信号，以原始价格模拟成交和估值。
 生产端只导入人工核实的公司行动台账，不会从价格跳变自动修改持仓。
+持有期拉伸保护同样只读前复权收盘，减仓/恢复的股数则按原始收盘和现金口径计算。
 
 - 现金分红通常不改变份额，应按登记日记录应收红利，到账日再增加现金。
 - 拆分/合并/份额折算会按基金公告改变份额和单位成本；原始买入成交不能
@@ -131,13 +132,19 @@ python -m public_ledger.strategy_snapshot --history ../deploy/easyMoney/state/pu
 - 新快照按原锚点与已配置的交易日历提供主策略下次 20 个交易日复核的预计收盘日期。
   复核不等于成交。如果只是这项预测缺少未来日历，页面显示「待交易日历确认」，
   不影响已满足日历和行情要求的当日发布；同日重跑不回填旧快照。
+- 持有期拉伸保护自 **2026-12-10 执行日**（2026-12-09 收盘信号）启用。
+  此前执行日不介入保护，`2026-10-25 ~ 2026-12-09` 的已发布路径保持不变。
+  同一标的续持且前收严格超过拉伸边界时，下一开盘把目标权重降至 25%（主策略与
+  601988 兜底层），条件解除后按原权重恢复；新买、换码、2 号补位和原退出不套用保护。
+- 保护指令在页面显示为 `REDUCE`（局部减仓）或 `RESTORE`（加仓恢复）。
+  参考计划只使用原始收盘价、可用现金和应收红利估算，不把应收红利提前计入买入预算。
 - 计划是收盘估算，不预知次日跳空、停牌或公司行动后的最终可交易份额。
   涉及份额折算/分红时仍需核对公告和人工台账，不应直接照抄估算数量。
 
 ## GitHub 人工确认流程
 
-仓库保留 `Strategy3/corporate_actions.json` 作为人工审核台账，初始为空。
-行情刷新成功后，`Strategy3/detect_actions.py` 将 raw/qfq 因子跳变候选写入
+仓库保留 `Strategy4/corporate_actions.json` 作为人工审核台账，初始为空。
+行情刷新成功后，`Strategy4/detect_actions.py` 将 raw/qfq 因子跳变候选写入
 Actions 附件，保留 30 天。候选只提示可能事件，状态固定为 `unconfirmed`，
 不会自动改持仓。
 
@@ -158,9 +165,9 @@ workflow。生产端读取并校验台账，将确认事件传给 raw 价格回�
 ```powershell
 python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
-python -m compileall -q Strategy3 public-ledger tests
+python -m compileall -q Strategy4 public-ledger tests
 node --test tests/test_public_ledger_scheduler.mjs
 ```
 
 完整刷新会访问腾讯行情接口并在被 `.gitignore` 排除的
-`Strategy3/data/`、`Strategy3/state/` 中写入运行产物。
+`Strategy4/data/`、`Strategy4/state/` 中写入运行产物。

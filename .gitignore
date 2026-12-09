@@ -10,9 +10,9 @@ venv/
 *.tmp
 .DS_Store
 
-Strategy3/data/
-Strategy3/state/
-Strategy3/index.html
+Strategy4/data/
+Strategy4/state/
+Strategy4/index.html
 
 public-ledger/state/*.sqlite
 public-ledger/state/*.sqlite-*

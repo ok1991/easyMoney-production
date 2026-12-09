@@ -32,7 +32,7 @@ class ProductionWorkflowTest(unittest.TestCase):
         self.assertNotIn("--no-refresh", self.text)
         refresh = self._step("Refresh market data")
         self.assertIn("if: steps.gate.outputs.publish == 'true'", refresh)
-        self.assertIn("working-directory: Strategy3", refresh)
+        self.assertIn("working-directory: Strategy4", refresh)
         command = r"(?m)^        run: python run\.py$"
         self.assertRegex(refresh, command)
         self.assertEqual(len(re.findall(command, self.text)), 1)
@@ -60,7 +60,7 @@ class ProductionWorkflowTest(unittest.TestCase):
             'if [ "$published" != "state/public-snapshots.jsonl" ]',
             publish,
         )
-        self.assertNotIn("Strategy3", publish)
+        self.assertNotIn("Strategy4", publish)
         self.assertNotIn("git add -A", publish)
         self.assertIn("git push origin HEAD:main", publish)
 
@@ -86,6 +86,13 @@ class ProductionWorkflowTest(unittest.TestCase):
         self.assertIn("ssh-key: ${{ secrets.EASYMONEY_DEPLOY_KEY }}", target)
         self.assertIn("permissions:\n  contents: read", self.text)
         self.assertNotIn("permissions: write-all", self.text)
+
+    def test_strategy4_is_the_only_execution_directory(self) -> None:
+        self.assertIn("python -m compileall -q Strategy4 public-ledger tests", self.text)
+        self.assertNotIn("Strategy3", self.text)
+        worker = (ROOT / "ops" / "public-ledger-scheduler" / "worker.mjs").read_text(encoding="utf-8")
+        self.assertIn('../../Strategy4/core/exchange-calendar.json', worker)
+        self.assertNotIn("Strategy3", worker)
 
     def test_forbidden_runtime_files_are_not_tracked(self) -> None:
         tracked = subprocess.check_output(

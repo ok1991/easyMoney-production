@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "public-ledger"))
-sys.path.insert(0, str(ROOT / "Strategy3"))
+sys.path.insert(0, str(ROOT / "Strategy4"))
 
 from public_ledger.launch import (  # noqa: E402
     LAUNCH_DATE,

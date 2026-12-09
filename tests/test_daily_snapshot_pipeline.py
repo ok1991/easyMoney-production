@@ -15,7 +15,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "public-ledger"))
-sys.path.insert(0, str(ROOT / "Strategy3"))
+sys.path.insert(0, str(ROOT / "Strategy4"))
 
 import run as daily_runner
 from config import load_config, universe_codes

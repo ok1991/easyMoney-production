@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "Strategy3"))
+sys.path.insert(0, str(ROOT / "Strategy4"))
 
 from core.trading_calendar import SHANGHAI, is_session, latest_closed_session, next_session, require_calendar_coverage
 

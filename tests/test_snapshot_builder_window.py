@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pandas as pd
@@ -11,7 +12,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "public-ledger"))
-sys.path.insert(0, str(ROOT / "Strategy3"))
+sys.path.insert(0, str(ROOT / "Strategy4"))
 
 from public_ledger.strategy_snapshot import build_snapshot
 from public_ledger.snapshot_history import append_snapshot
@@ -29,8 +30,9 @@ class SnapshotBuilderWindowTest(unittest.TestCase):
                 close = pd.DataFrame({"601988": 7.0}, index=dates[dates <= as_of])
                 equity = pd.Series(10000.0, index=close.loc["2026-10-26":].index)
                 equity.attrs.update(positions_end={}, cash_end=10000.0)
-                instruction = {"asof": as_of, "next_session": str((pd.Timestamp(as_of) + pd.offsets.BDay(1)).date()), "action": "CASH", "code": None}
-                with patch("strategy.load_ohlc", return_value={"close": close, "amount": close}), patch("public_ledger.strategy_snapshot._run_forward_only", return_value=(equity, pd.DataFrame(), pd.DataFrame())), patch("strategy.make_locked20_fallback_instruction", return_value=instruction), patch("public_ledger.strategy_snapshot.BENCHMARK_PATH", benchmark_path):
+                instruction = {"asof": as_of, "next_session": str((pd.Timestamp(as_of) + pd.offsets.BDay(1)).date()), "action": "CASH", "code": None, "target_weight": 0.0}
+                guard_run = SimpleNamespace(candidate_equity=equity, candidate_trades=pd.DataFrame())
+                with patch("strategy.load_ohlc", return_value={"close": close, "amount": close}), patch("public_ledger.strategy_snapshot._run_forward_only", return_value=(guard_run, instruction)), patch("public_ledger.strategy_snapshot.BENCHMARK_PATH", benchmark_path):
                     snapshot = build_snapshot()
                 validate_public_payload(snapshot)
                 history = append_snapshot(history, snapshot)

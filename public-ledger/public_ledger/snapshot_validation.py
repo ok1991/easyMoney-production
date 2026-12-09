@@ -173,19 +173,25 @@ def validate_public_payload(
 def validate_reference_plan(plan: dict[str, Any], as_of: str) -> None:
     if plan.get("basis") != "RAW_CLOSE_ESTIMATE" or plan.get("quantity") is not None:
         raise RuntimeError("模型计划必须标明收盘估算，不得冒充最终数量")
-    if plan.get("action") not in {"BUY", "SELL", "HOLD", "CASH"}:
+    action = plan.get("action")
+    if action not in {"BUY", "SELL", "HOLD", "CASH", "REDUCE", "RESTORE"}:
         raise RuntimeError("模型计划动作无效")
     if _day(plan.get("signal_date"), "计划信号日") != as_of:
         raise RuntimeError("计划信号日与账户日期不一致")
     if _day(plan.get("execute_date"), "计划执行日") <= as_of:
         raise RuntimeError("计划执行日必须晚于信号日")
     _number(plan.get("estimated_cash_after"), "计划剩余现金", minimum=Decimal(0))
-    if plan.get("action") == "BUY":
+    if action == "BUY":
         _number(plan.get("buy_budget"), "买入预算", minimum=Decimal(0))
+    elif action == "RESTORE":
+        _number(plan.get("buy_budget"), "加仓预算", minimum=Decimal(0))
+    elif action == "REDUCE":
+        if plan.get("buy_budget") is not None:
+            raise RuntimeError("REDUCE 计划不得给出买入预算")
     legs = plan.get("legs")
     if not isinstance(legs, list) or len(legs) > 2:
         raise RuntimeError("标准模型计划最多包含卖买两腿")
-    if plan["action"] in {"HOLD", "CASH"} and legs:
+    if action in {"HOLD", "CASH"} and legs:
         raise RuntimeError("持有或空仓计划不得包含交易")
     seen = []
     for item in legs:
@@ -201,7 +207,29 @@ def validate_reference_plan(plan: dict[str, Any], as_of: str) -> None:
         seen.append(item["side"])
     if seen not in ([], ["BUY"], ["SELL"], ["SELL", "BUY"]):
         raise RuntimeError("计划必须先卖后买且不得重复")
-    if "BUY" in seen and (plan["action"] != "BUY" or legs[-1]["code"] != plan.get("code")):
+    if action == "REDUCE":
+        _code(plan, "计划")
+        if seen not in ([], ["SELL"]) or (seen and legs[0]["code"] != plan.get("code")):
+            raise RuntimeError("REDUCE 计划只能卖出本标的")
+        return
+    if action == "RESTORE":
+        _code(plan, "计划")
+        if seen not in ([], ["BUY"]) or (seen and legs[-1]["code"] != plan.get("code")):
+            raise RuntimeError("RESTORE 计划只能买入本标的")
+        if seen:
+            _equal(
+                Decimal(str(plan["buy_budget"])),
+                Decimal(str(legs[-1]["estimated_amount"])) + Decimal(str(legs[-1]["estimated_commission"])) + Decimal(str(plan["estimated_cash_after"])),
+                "加仓预算与预计支出、剩余现金", CENT * 2,
+            )
+        else:
+            _equal(
+                Decimal(str(plan["buy_budget"])),
+                Decimal(str(plan["estimated_cash_after"])),
+                "加仓预算与剩余现金", CENT * 2,
+            )
+        return
+    if "BUY" in seen and (action != "BUY" or legs[-1]["code"] != plan.get("code")):
         raise RuntimeError("计划买入标的与动作不一致")
     if "BUY" in seen:
         _equal(

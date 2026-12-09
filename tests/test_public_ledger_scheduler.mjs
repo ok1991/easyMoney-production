@@ -23,7 +23,7 @@ async function checkSite(context, time, fetchResponse) {
 
 test("sets weekday 18:52 dispatch and 19:55 log-only check without a public route", async () => {
   const configPath = new URL("../ops/public-ledger-scheduler/wrangler.toml", import.meta.url);
-  const config = await readFile(configPath, "utf8");
+  const config = (await readFile(configPath, "utf8")).replace(/\r\n/g, "\n");
   assert.match(config, /^crons = \["52 10 \* \* MON-FRI", "55 11 \* \* MON-FRI"\]$/m);
   assert.match(config, /^workers_dev = false$/m);
   assert.match(config, /^preview_urls = false$/m);

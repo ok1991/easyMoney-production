@@ -17,10 +17,11 @@
   "source": {
     "config": "config.yaml",
     "entrypoint": "run.py",
-    "database": "state/strategy3.sqlite",
+    "database": "state/strategy4.sqlite",
     "report": "index.html"
   },
-  "config_fingerprint": "0c205cfbaeccbd46",
+  "strategy4_note": "本文件是Strategy4复制的原策略基底绑定；正式持有保护绑定见strategy4_held_guard_binding.json。v3 精简了死参数（min_amount/amount_window/target_vol/breadth_denom）与 601988 的 MA60/MA120 入场条件，历史 v1/v2 evaluation 指标保持原记录。",
+  "config_fingerprint": "f074c54cca609a37",
   "universe": [
     "159206",
     "159259",
@@ -99,6 +100,7 @@
   "notes": [
     "v1已因夏普和最大回撤门槛被拒绝，本文件不修改v1历史结果。",
     "v2唯一规则变更是把MA20相等日从跌破改为站上；这不是对v1结果的参数回改，而是新版本边界定义。",
+    "v3按用户确认的 B（C2_P0keep_plus_I6）精简：删除结构性无效的 target_vol/breadth_denom/min_amount/amount_window，删除 601988 的 MA60/MA120 入场过滤；历史 evaluation 指标不重算、不篡改。",
     "用户明确要求接入执行端；历史门槛仍必须如实记录，不能因接入而改为通过。",
     "样本内回测，不是实盘资格。",
     "接入执行端是用户明确决策；历史门槛失败仍按原记录保留。"

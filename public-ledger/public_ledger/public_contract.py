@@ -18,26 +18,28 @@ FORBIDDEN_PUBLIC_KEY_PARTS = frozenset(
         "candidates",
         "config_fingerprint",
         "factor",
+        "guard",
         "instruction_signal_date",
         "note",
         "reason",
         "score",
         "source",
         "strategy",
+        "stretch",
         "target_weight",
+        "threshold",
         "weight",
     }
 )
-SENSITIVE_VALUE_PARTS = ("strategy3", "sqlite", ".env", "api key", "token")
+SENSITIVE_VALUE_PARTS = ("strategy3", "strategy4", "sqlite", ".env", "api key", "token")
 
 _WINDOWS_ABSOLUTE_PATH = re.compile(
     r"(?i)(?:^|[^a-z0-9])(?:[a-z]:[\\/])"
 )
 _WINDOWS_UNC_PATH = re.compile(r"(?:^|[\s\"'=])\\\\[^\\\s]+[\\/]")
-_POSIX_LOCAL_PATH = re.compile(
-    r"(?i)(?:^|[\s\"'=]|file:/{2})/"
-    r"(?:users|home|root|tmp|var|opt|mnt|srv|etc|volumes|private)/"
-)
+_LOCAL_FILE_URI = re.compile(r"(?i)(?:^|[\s\"'=])file:")
+# URL 中的 ://、相对路径中的 / 和 ./、../ 不计入，其余以 / 开头的 token 视为绝对路径。
+_POSIX_ABSOLUTE_PATH = re.compile(r"(?<![a-z0-9:/.])/(?!/)", re.IGNORECASE)
 
 
 def _normalize_key(value: Any) -> str:
@@ -58,9 +60,10 @@ def _contains_forbidden_key_part(key: str) -> bool:
 
 def _contains_local_absolute_path(value: str) -> bool:
     return bool(
-        _WINDOWS_ABSOLUTE_PATH.search(value)
+        _LOCAL_FILE_URI.search(value)
+        or _WINDOWS_ABSOLUTE_PATH.search(value)
         or _WINDOWS_UNC_PATH.search(value)
-        or _POSIX_LOCAL_PATH.search(value)
+        or _POSIX_ABSOLUTE_PATH.search(value)
     )
 
 

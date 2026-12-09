@@ -1,7 +1,7 @@
-"""Build the daily public snapshot from the Strategy3 execution run.
+"""Build the daily public snapshot from the Strategy4 execution run.
 
 The execution strategy is replayed from cached market data. The emitted JSON is
-a strict allow-list; Strategy3 candidates, reasons, weights and fingerprints
+a strict allow-list; Strategy4 candidates, reasons, weights and fingerprints
 never leave this module.
 """
 
@@ -35,23 +35,11 @@ from .snapshot_store import PUBLIC_ROOT, SNAPSHOT_PATH, read_snapshots
 from .snapshot_history import append_snapshot
 from .snapshot_validation import validate_snapshot_history
 from .reference_plan import build_reference_plan
+from .public_contract import assert_public_contract
 
 
-STRATEGY_ROOT = PUBLIC_ROOT.parent / "Strategy3"
+STRATEGY_ROOT = PUBLIC_ROOT.parent / "Strategy4"
 BENCHMARK_PATH = STRATEGY_ROOT / "data" / "510300_daily.parquet"
-FORBIDDEN_KEYS = {
-    "reason",
-    "score",
-    "candidate",
-    "candidates",
-    "backtest",
-    "weight",
-    "target_weight",
-    "config_fingerprint",
-    "factor",
-    "strategy",
-    "source",
-}
 
 
 def _money(value: Any) -> float:
@@ -61,7 +49,7 @@ def _money(value: Any) -> float:
 
 
 def _trade_amounts(row: Any) -> tuple[Decimal, Decimal]:
-    """Normalize a Strategy3 trade to the cent-level public fact fields."""
+    """Normalize a Strategy4 trade to the cent-level public fact fields."""
     amount = Decimal(str(row.amount)).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP
     )
@@ -223,18 +211,6 @@ def _benchmark_equities(series: list[dict[str, Any]], path: Path) -> list[float]
     ]
 
 
-def _assert_public_payload(value: Any) -> None:
-    if isinstance(value, dict):
-        overlap = set(value) & FORBIDDEN_KEYS
-        if overlap:
-            raise RuntimeError(f"公开快照包含内部字段: {sorted(overlap)}")
-        for item in value.values():
-            _assert_public_payload(item)
-    elif isinstance(value, list):
-        for item in value:
-            _assert_public_payload(item)
-
-
 def _run_forward_only(
     ohlc: dict[str, Any],
     config: dict[str, Any],
@@ -243,85 +219,36 @@ def _run_forward_only(
     end: str,
     execution_ohlc: dict[str, Any] | None = None,
     corporate_actions: tuple[Any, ...] = (),
-) -> tuple[Any, Any, Any]:
-    """Replay Strategy3 from an empty account at the public launch boundary."""
-    import pandas as pd
+) -> tuple[Any, dict[str, Any]]:
+    """Replay Strategy4 from an empty account at the public launch boundary."""
+    from guard import STRATEGY4_CUTOVER, make_guard_instruction, run_held_guard
+    from strategy import reference_target
 
-    from strategy import (
-        reference_target,
-        _rolling_mean,
-        ma20_exit,
-        run_backtest,
-        universe_codes,
-    )
+    def target_fn(close: Any, amount: Any, _account_start: str, target_end: str, cfg: dict[str, Any]) -> Any:
+        # 公开账户锚点固定为上线后首个交易日，不随每日回放窗口漂移。
+        return reference_target(close, amount, start, target_end, cfg)
 
-    close = ohlc["close"]
-    signal = reference_target(
-        close,
-        ohlc["amount"],
-        start,
-        end,
+    guard_run = run_held_guard(
+        ohlc,
         config,
-    ).loc[:end]
-    costs = config["costs"]
-    core_close = close.loc[:, universe_codes(config)]
-    primary_exit = ma20_exit(
-        core_close,
-        _rolling_mean(core_close, int(config["locked_daily"]["ma_exit"])),
-        exit_buffer=float(config["locked_daily"]["ma_exit_buffer"]),
-    )
-    mode_by_date = signal.attrs["mode_by_date"]
-
-    def close_exit_for_priority(
-        position: int,
-        quantity: Any,
-        entry: Any,
-    ) -> dict[int, str]:
-        day = close.index[position]
-        key = str(day.date())
-        mode = mode_by_date.get(key)
-        if mode == "primary":
-            return primary_exit(position, quantity, entry)
-        if mode != "third":
-            return {}
-        snapshot = next(
-            row for row in signal.attrs["snapshots"] if row["date"] == key
-        )
-        if not snapshot.get("third_exit"):
-            return {}
-        code = str(config["third_choice"]["code"])
-        column = int(close.columns.get_loc(code))
-        return (
-            {column: str(snapshot.get("third_exit_reason") or "third_exit")}
-            if quantity[column] > 0
-            else {}
-        )
-
-    equity, trades = run_backtest(
-        execution_ohlc or ohlc,
-        signal,
-        initial_capital=float(costs["initial_capital"]),
-        lot_size=int(costs["lot_size"]),
-        commission_pct=float(costs["commission_pct"]),
-        slippage_pct=float(costs.get("slippage_pct", 0.0)),
-        min_commission=float(costs.get("min_commission", 0.0)),
-        rebalance_days=1,
-        rebalance_execution="next_open",
-        rebalance_dates=pd.to_datetime(signal.attrs["rebalance_dates"]),
-        max_weight_per_code=1.0,
-        max_positions=1,
-        allow_add=False,
-        allow_trim=False,
-        atr_stop_mult=None,
-        trail_mult=None,
-        drawdown_brake=None,
-        breakeven_arm=None,
-        start_date=start,
-        close_exit_rule=close_exit_for_priority,
+        end=end,
+        execution_ohlc=execution_ohlc,
         corporate_actions=corporate_actions,
-        price_basis="raw" if (execution_ohlc is not None or corporate_actions) else "unspecified",
+        start_date=start,
+        guard_start=STRATEGY4_CUTOVER,
+        base_target_fn=target_fn,
     )
-    return equity, trades, signal
+    execution = execution_ohlc or ohlc
+    instruction = make_guard_instruction(
+        ohlc,
+        config,
+        guard_run,
+        asof=end,
+        base_target_fn=target_fn,
+        account_start=start,
+        execution_close=execution["close"],
+    )
+    return guard_run, instruction
 
 
 def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
@@ -331,18 +258,23 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
 
     import pandas as pd
 
-    from config import display_names, load_config, validate_locked20_fallback_binding
+    from config import (
+        display_names,
+        load_config,
+        validate_held_guard_binding,
+        validate_locked20_fallback_binding,
+    )
     from core.corporate_actions import load_corporate_actions
     from core.rules import next_scheduled_review_date
     from core.trading_calendar import log_provisional_calendar
     from strategy import (
         REFERENCE_SIGNAL_CUTOVER,
         load_ohlc,
-        make_locked20_fallback_instruction,
     )
 
     config = load_config()
     validate_locked20_fallback_binding(config)
+    validate_held_guard_binding(config)
     names = display_names(config)
     ohlc = load_ohlc(config, end=None)
     raw_ohlc = load_ohlc(config, end=None, adjustment="none")
@@ -356,21 +288,21 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
     asof_day = str(asof.date())
     if asof_day < launch_day:
         raise RuntimeError(
-            f"Strategy3 行情日期 {asof_day} 早于公开上线日期 {launch_day}"
+            f"Strategy4 行情日期 {asof_day} 早于公开上线日期 {launch_day}"
         )
     configured_cash = Decimal(str(config["costs"]["initial_capital"])).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP
     )
     if configured_cash != INITIAL_CASH:
-        raise RuntimeError("Strategy3 初始资金与公开上线资金不一致")
+        raise RuntimeError("Strategy4 初始资金与公开上线资金不一致")
 
     post_launch = close.index[close.index > pd.Timestamp(launch_day)]
     if post_launch.empty:
         if asof_day == launch_day:
             return bootstrap_snapshot(launch_day, INITIAL_CASH)
-        raise RuntimeError("公开上线后没有可回放的 Strategy3 行情")
+        raise RuntimeError("公开上线后没有可回放的 Strategy4 行情")
     forward_start = str(post_launch[0].date())
-    equity, trades, signal = _run_forward_only(
+    guard_run, instruction = _run_forward_only(
         ohlc,
         config,
         start=forward_start,
@@ -378,9 +310,8 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
         execution_ohlc=raw_ohlc,
         corporate_actions=corporate_actions,
     )
-    instruction = make_locked20_fallback_instruction(
-        close, ohlc["amount"], asof, config, signal=signal, equity=equity, account_start=forward_start
-    )
+    equity = guard_run.candidate_equity
+    trades = guard_run.candidate_trades
 
     cutoff = (asof - timedelta(days=365)).isoformat()[:10]
     cutoff = max(cutoff, launch_day)
@@ -418,7 +349,7 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
     cash = float(equity.attrs["cash_end"]) + float(equity.attrs.get("receivables_end", 0.0))
     total_equity = float(equity.iloc[-1])
     if abs(cash + market_value - total_equity) > 0.01:
-        raise RuntimeError("Strategy3现金、持仓市值和总资产不一致")
+        raise RuntimeError("Strategy4现金、持仓市值和总资产不一致")
 
     code = instruction.get("code")
     visible_fills = _visible_fills(trades, names, cutoff)
@@ -426,6 +357,8 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
         {"signal_date": instruction["asof"], "execute_date": instruction["next_session"],
          "action": instruction["action"], "code": code, "name": names.get(code, "") if code else None},
         positions, float(equity.attrs["cash_end"]), raw_ohlc["close"].loc[asof], names, config["costs"],
+        target_weight=float(instruction["target_weight"]),
+        receivables=float(equity.attrs.get("receivables_end", 0.0)),
     )
     if asof_day >= REFERENCE_SIGNAL_CUTOVER:
         review_date = next_scheduled_review_date(
@@ -464,7 +397,7 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
             "series": series,
         },
     }
-    _assert_public_payload(snapshot)
+    assert_public_contract(snapshot, context="公开快照")
     validate_forward_only_snapshot(snapshot, launch_day)
     return snapshot
 

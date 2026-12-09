@@ -19,10 +19,8 @@
     ],
     "buy": [
       "收盘 >= 20日均线",
-      "收盘 >= 60日均线",
-      "收盘 >= 120日均线",
-    "收盘较前一日上涨",
-    "收盘 <= 20日均线 * (1 + 5%)"
+      "收盘较前一日上涨",
+      "收盘 <= 20日均线 * (1 + 5%)"
     ],
     "sell": [
       "主策略出现合格目标",
@@ -44,7 +42,7 @@
   },
   "evaluation": {
     "same_window": true,
-    "baseline": "strategy3_locked20_fallback_v2 without third choice",
+    "baseline": "locked20_fallback_v2 base without third choice",
     "report": [
       "end_equity",
       "annual_return",
@@ -67,6 +65,7 @@
   "notes": [
     "不改locked_daily、Strategy2、主策略股票池和2号股票池。",
     "601988不进入主策略或2号排名，不改变两者的候选表。",
+    "v3（用户确认 B/C2_P0keep_plus_I6）：买入条件移除 MA60/MA120 过滤，仅保留站上 MA20、当日上涨、相对 MA20 拉伸不超过 5%；持有 50% 保护同步降为 25%。",
     "执行端仍保持live=false，只生成研究指令。"
   ]
 }

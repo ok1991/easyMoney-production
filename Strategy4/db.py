@@ -1,4 +1,4 @@
-"""Strategy3 SQLite：子账户指令、完整交易和组合净值只从这里读写。"""
+"""Strategy4 SQLite：保护指令、逐日账本、保护事件和净值只从这里读写。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parent
-DB_PATH = ROOT / "state" / "strategy3.sqlite"
+DB_PATH = ROOT / "state" / "strategy4.sqlite"
 
 
 SCHEMA = """
@@ -151,6 +151,77 @@ CREATE TABLE IF NOT EXISTS closed_trades (
     child TEXT NOT NULL DEFAULT '',
     reason TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS guard_events (
+    date TEXT PRIMARY KEY,
+    signal_date TEXT,
+    previous_code TEXT,
+    previous_weight REAL NOT NULL,
+    code TEXT,
+    weight REAL NOT NULL,
+    action TEXT NOT NULL,
+    guard_applied INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    layer TEXT,
+    held TEXT,
+    pending_exit TEXT,
+    close REAL,
+    ma REAL,
+    threshold REAL,
+    stretch REAL,
+    max_stretch REAL,
+    payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS guard_evaluations (
+    date TEXT PRIMARY KEY,
+    held TEXT,
+    target_code TEXT,
+    layer TEXT,
+    condition INTEGER,
+    valid INTEGER,
+    equal_boundary INTEGER,
+    eligible INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    pending_exit TEXT,
+    close REAL,
+    ma REAL,
+    threshold REAL,
+    stretch REAL,
+    max_stretch REAL,
+    original_weight REAL NOT NULL,
+    effective_weight REAL NOT NULL,
+    payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS guard_state (
+    asof TEXT PRIMARY KEY,
+    code TEXT,
+    protected INTEGER NOT NULL,
+    target_weight REAL NOT NULL,
+    signal_date TEXT,
+    close REAL,
+    ma REAL,
+    threshold REAL,
+    stretch REAL,
+    reason TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS unfilled_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date TEXT NOT NULL,
+    code TEXT NOT NULL,
+    side TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    target_weight REAL,
+    current_shares INTEGER,
+    blocked_by TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT '',
+    next_available TEXT,
+    payload TEXT NOT NULL
+);
 """
 
 
@@ -178,6 +249,11 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
         conn.execute("ALTER TABLE fills_detail ADD COLUMN trade_reason TEXT")
     if "strategy_source" not in fill_columns:
         conn.execute("ALTER TABLE fills_detail ADD COLUMN strategy_source TEXT")
+    unfilled_columns = {row[1] for row in conn.execute("PRAGMA table_info(unfilled_actions)").fetchall()}
+    if "status" not in unfilled_columns:
+        conn.execute("ALTER TABLE unfilled_actions ADD COLUMN status TEXT NOT NULL DEFAULT ''")
+    if "next_available" not in unfilled_columns:
+        conn.execute("ALTER TABLE unfilled_actions ADD COLUMN next_available TEXT")
     if "name" not in columns:
         conn.execute("ALTER TABLE candidates ADD COLUMN name TEXT NOT NULL DEFAULT ''")
     if "change_20" not in columns:
@@ -243,6 +319,9 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
 def reset(conn: sqlite3.Connection) -> None:
     # forward_fills是前向验证账本；重置模型回测状态时不得清除真实/影子成交。
     for table in (
+        "guard_events",
+        "guard_evaluations",
+        "guard_state",
         "fills_detail",
         "closed_trades",
         "candidates",
@@ -496,6 +575,7 @@ def save_run(conn: sqlite3.Connection, snapshot: dict[str, Any]) -> None:
             (date, float(equity_value), float(locked_value), float(strategy2_value), float(benchmark_value)),
         )
     # verify_fills 只是模型指令与回测路径的一致性自检，不是前向/券商成交。
+    conn.execute("DELETE FROM fills")
     for fill in snapshot.get("model_fill_checks") or snapshot.get("fills") or []:
         conn.execute(
             """
@@ -520,7 +600,6 @@ def save_run(conn: sqlite3.Connection, snapshot: dict[str, Any]) -> None:
             ),
         )
     # save_run 每次重建回测账本；模型自检同样只保留当前运行结果。
-    conn.execute("DELETE FROM fills")
     conn.execute("DELETE FROM fills_detail")
     for row in snapshot.get("fills_detail") or []:
         conn.execute(
@@ -565,6 +644,115 @@ def save_run(conn: sqlite3.Connection, snapshot: dict[str, Any]) -> None:
                 float(row.get("commission") or 0.0),
                 row.get("child") or "",
                 row.get("reason") or "",
+            ),
+        )
+    conn.execute("DELETE FROM guard_events")
+    for row in snapshot.get("guard_events") or []:
+        conn.execute(
+            """
+            INSERT INTO guard_events(
+                date, signal_date, previous_code, previous_weight, code, weight,
+                action, guard_applied, reason, layer, held, pending_exit,
+                close, ma, threshold, stretch, max_stretch, payload
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(row["date"]),
+                row.get("signal_date"),
+                row.get("previous_code"),
+                float(row.get("previous_weight") or 0.0),
+                row.get("code"),
+                float(row.get("weight") or 0.0),
+                str(row["action"]),
+                1 if row.get("guard_applied") else 0,
+                str(row.get("reason") or ""),
+                row.get("layer"),
+                row.get("held"),
+                row.get("pending_exit"),
+                None if row.get("close") is None else float(row["close"]),
+                None if row.get("ma") is None else float(row["ma"]),
+                None if row.get("threshold") is None else float(row["threshold"]),
+                None if row.get("stretch") is None else float(row["stretch"]),
+                None if row.get("max_stretch") is None else float(row["max_stretch"]),
+                json.dumps(row, ensure_ascii=False, sort_keys=True),
+            ),
+        )
+    conn.execute("DELETE FROM guard_evaluations")
+    for row in snapshot.get("guard_evaluations") or []:
+        conn.execute(
+            """
+            INSERT INTO guard_evaluations(
+                date, held, target_code, layer, condition, valid, equal_boundary,
+                eligible, reason, pending_exit, close, ma, threshold, stretch,
+                max_stretch, original_weight, effective_weight, payload
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(row["date"]),
+                row.get("held"),
+                row.get("target_code"),
+                row.get("layer"),
+                None if row.get("condition") is None else 1 if row["condition"] else 0,
+                None if row.get("valid") is None else 1 if row["valid"] else 0,
+                None if row.get("equal_boundary") is None else 1 if row["equal_boundary"] else 0,
+                1 if row.get("eligible") else 0,
+                str(row.get("reason") or ""),
+                row.get("pending_exit"),
+                None if row.get("close") is None else float(row["close"]),
+                None if row.get("ma") is None else float(row["ma"]),
+                None if row.get("threshold") is None else float(row["threshold"]),
+                None if row.get("stretch") is None else float(row["stretch"]),
+                None if row.get("max_stretch") is None else float(row["max_stretch"]),
+                float(row.get("original_weight") or 0.0),
+                float(row.get("effective_weight") or 0.0),
+                json.dumps(row, ensure_ascii=False, sort_keys=True),
+            ),
+        )
+    conn.execute("DELETE FROM guard_state")
+    guard_state = snapshot.get("guard_state")
+    if guard_state:
+        conn.execute(
+            """
+            INSERT INTO guard_state(
+                asof, code, protected, target_weight, signal_date,
+                close, ma, threshold, stretch, reason, payload
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(guard_state["asof"]),
+                guard_state.get("code"),
+                1 if guard_state.get("protected") else 0,
+                float(guard_state.get("target_weight") or 0.0),
+                guard_state.get("signal_date"),
+                None if guard_state.get("close") is None else float(guard_state["close"]),
+                None if guard_state.get("ma") is None else float(guard_state["ma"]),
+                None if guard_state.get("threshold") is None else float(guard_state["threshold"]),
+                None if guard_state.get("stretch") is None else float(guard_state["stretch"]),
+                str(guard_state.get("reason") or ""),
+                json.dumps(guard_state, ensure_ascii=False, sort_keys=True),
+            ),
+        )
+    conn.execute("DELETE FROM unfilled_actions")
+    for row in snapshot.get("unfilled_actions") or []:
+        conn.execute(
+            """
+            INSERT INTO unfilled_actions(
+                date, code, side, reason, kind, target_weight,
+                current_shares, blocked_by, status, next_available, payload
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(row["date"]),
+                str(row["code"]),
+                str(row["side"]),
+                str(row.get("reason") or ""),
+                str(row.get("kind") or ""),
+                None if row.get("target_weight") is None else float(row["target_weight"]),
+                None if row.get("current_shares") is None else int(row["current_shares"]),
+                str(row.get("blocked_by") or ""),
+                str(row.get("status") or ""),
+                None if row.get("next_available") is None else str(row["next_available"]),
+                json.dumps(row, ensure_ascii=False, sort_keys=True),
             ),
         )
     conn.commit()
@@ -618,6 +806,15 @@ def save_forward_fills(
     conn.commit()
 
 
+def _row_with_payload(row: sqlite3.Row) -> dict[str, Any]:
+    """列字段覆盖 payload，兼容旧库缺少 action 等新字段。"""
+    item = dict(row)
+    payload = item.pop("payload", None)
+    if payload:
+        item = {**json.loads(payload), **item}
+    return item
+
+
 def load_latest(conn: sqlite3.Connection) -> dict[str, Any] | None:
     run = conn.execute("SELECT * FROM runs ORDER BY asof DESC LIMIT 1").fetchone()
     if run is None:
@@ -650,9 +847,9 @@ def load_latest(conn: sqlite3.Connection) -> dict[str, Any] | None:
     ).fetchall()
     fill_details = conn.execute(
         """
-        SELECT child, date, code, side, shares, price, amount, commission, change_pct, pnl, pair_date, reason, trade_reason, strategy_source
+        SELECT id, child, date, code, side, shares, price, amount, commission, change_pct, pnl, pair_date, reason, trade_reason, strategy_source
         FROM fills_detail
-        ORDER BY date, child, code, side
+        ORDER BY date DESC, id DESC
         """
     ).fetchall()
     closed = conn.execute(
@@ -660,6 +857,33 @@ def load_latest(conn: sqlite3.Connection) -> dict[str, Any] | None:
         SELECT code, buy_date, sell_date, shares, buy_price, sell_price, change_pct, pnl, commission, child, reason
         FROM closed_trades
         ORDER BY sell_date DESC, buy_date DESC, code
+        """
+    ).fetchall()
+    guard_events = conn.execute(
+        """
+        SELECT date, signal_date, previous_code, previous_weight, code, weight,
+               action, guard_applied, reason, layer, held, pending_exit,
+               close, ma, threshold, stretch, max_stretch
+        FROM guard_events
+        ORDER BY date
+        """
+    ).fetchall()
+    guard_evaluations = conn.execute(
+        """
+        SELECT date, held, target_code, layer, condition, valid, equal_boundary,
+               eligible, reason, pending_exit, close, ma, threshold, stretch,
+               max_stretch, original_weight, effective_weight, payload
+        FROM guard_evaluations
+        ORDER BY date
+        """
+    ).fetchall()
+    guard_state = conn.execute("SELECT * FROM guard_state ORDER BY asof DESC LIMIT 1").fetchone()
+    unfilled_actions = conn.execute(
+        """
+        SELECT date, code, side, reason, kind, target_weight, current_shares,
+               blocked_by, status, next_available
+        FROM unfilled_actions
+        ORDER BY date, code, side, kind
         """
     ).fetchall()
     loaded = dict(instruction) if instruction else {}
@@ -684,4 +908,8 @@ def load_latest(conn: sqlite3.Connection) -> dict[str, Any] | None:
         "history": [dict(row) for row in history],
         "closed_trades": [dict(row) for row in closed],
         "fills_detail": [dict(row) for row in fill_details],
+        "guard_events": [dict(row) for row in guard_events],
+        "guard_evaluations": [_row_with_payload(row) for row in guard_evaluations],
+        "guard_state": dict(guard_state) if guard_state else None,
+        "unfilled_actions": [dict(row) for row in unfilled_actions],
     }

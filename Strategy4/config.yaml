@@ -1,5 +1,5 @@
-# Strategy3执行端：主策略 + 2号补位 + 601988兜底策略。
-# 本文件独立运行；不读取、不修改 locked_daily 和 Strategy2。
+# Strategy4独立执行端：主策略 + 2号补位 + 601988兜底策略 + 持有期拉伸保护。
+# 本文件独立运行；不读取、不修改 Strategy3、locked_daily 和 Strategy2。
 # 优先级：主策略 -> 2号补位 -> 601988兜底；全部使用前一日收盘信号、下一交易日开盘成交。
 
 # universe 只包含13只行业ETF。
@@ -61,16 +61,12 @@ overlay:
 
 locked_daily:
   min_history: 120
-  min_amount: 0
-  amount_window: 20
   trend_fast: 60
   trend_slow: 120
   ma_exit: 20
   ma_exit_buffer: 0.005
   persist_days: 3
   max_stretch: 0.3
-  target_vol: 10.0
-  breadth_denom: 1
   rebalance_days: 20
   until_other: true
   ban_stretch_skip: true
@@ -105,14 +101,25 @@ third_choice:
   name: "中国银行"
   ma_exit: 20
   ma_exit_buffer: 0.005
-  trend_fast: 60
-  trend_slow: 120
   # 用户正式选择：601988只按优先级让位，自身不设退出。
   profit_trailing_exit: false
   factor_replacement: "无自体退出"
   consecutive_break_days: 2
   entry_ma20_stretch_max: 0.05
 
+# 只在原策略同一代码续持时生效：D-1收盘已进入既有拉伸区，D开盘按层降低原目标权重
+# （主仓25%、中行25%）；条件解除恢复原权重。2号补位不适用；新买/换码仍按原权重。
+# 主仓边界借用 locked_daily.trend_fast / max_stretch；
+# 中行边界借用 third_choice.ma_exit / entry_ma20_stretch_max。
+held_stretch_guard:
+  enabled: true
+  layer_reduce_factors:
+    primary: 0.25
+    third: 0.25
+  layers:
+    - primary
+    - third
+
 # 601988兜底策略：只做独立状态源，不改变13只ETF候选计算。
-# 买入：主策略和2号均无目标，且前一收盘站上20/60/120日均线、较前一日上涨、相对MA20拉伸不超过5%。
+# 买入：主策略和2号均无目标，且前一收盘站上20日均线、较前一日上涨、相对MA20拉伸不超过5%。
 # 卖出：只在主策略或2号出现目标时立即让位；601988自身不设退出。

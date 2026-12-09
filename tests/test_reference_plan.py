@@ -13,7 +13,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "public-ledger"))
-sys.path.insert(0, str(ROOT / "Strategy3"))
+sys.path.insert(0, str(ROOT / "Strategy4"))
 
 from core.engine import run_backtest
 from core.rules import next_scheduled_review_date
@@ -122,7 +122,10 @@ class InstructionAndCalendarTest(unittest.TestCase):
         equity = None
         if actual is not None:
             equity = pd.Series([10000.0], index=dates[:1])
-            equity.attrs.update(positions_end=actual, pending_exit_codes=list(pending))
+            equity.attrs.update(
+                positions_end=actual,
+                exit_queue_end={"2026-10-30": {code: "ma20_break" for code in pending}},
+            )
         return make_locked20_fallback_instruction(
             close, close, dates[0], {"window": {"start": "2026-10-30"}, "third_choice": {"code": "601988"}},
             signal=signal, equity=equity,
@@ -208,15 +211,22 @@ class ReferenceIntegrationTest(unittest.TestCase):
         prices["open"].loc["2026-11-02"] = close.loc["2026-10-30"]
         legacy = _make_fallback_target(close, prices["amount"], "2026-10-26", "2026-11-02", config)
         self.assertEqual(legacy.loc["2026-11-02"].idxmax(), "601988")
-        with patch("strategy.reference_target", return_value=legacy):
-            old_equity, old_trades, _ = _run_forward_only(prices, config, start="2026-10-26", end="2026-11-02")
+        import strategy as strategy_module
+
+        real_reference = strategy_module.reference_target
+
+        def legacy_only_on_signal_day(close, amount, account_start, target_end, cfg):
+            if pd.Timestamp(target_end) == pd.Timestamp("2026-11-02"):
+                return legacy
+            return real_reference(close, amount, account_start, target_end, cfg)
+
+        with patch("strategy.reference_target", side_effect=legacy_only_on_signal_day):
+            old_run, _ = _run_forward_only(prices, config, start="2026-10-26", end="2026-11-02")
+        old_equity, old_trades = old_run.candidate_equity, old_run.candidate_trades
 
         before_prices = {key: frame.loc[:"2026-10-30"] for key, frame in prices.items()}
-        before, _, signal = _run_forward_only(before_prices, config, start="2026-10-26", end="2026-10-30")
-        instruction = make_locked20_fallback_instruction(
-            before_prices["close"], before_prices["amount"], "2026-10-30", config,
-            signal=signal, equity=before, account_start="2026-10-26",
-        )
+        before_run, instruction = _run_forward_only(before_prices, config, start="2026-10-26", end="2026-10-30")
+        before = before_run.candidate_equity
         self.assertEqual((instruction["action"], instruction["code"]), ("BUY", "159259"))
         plan = build_reference_plan(
             {"signal_date": instruction["asof"], "execute_date": instruction["next_session"],
@@ -225,8 +235,9 @@ class ReferenceIntegrationTest(unittest.TestCase):
             before.attrs["cash_end"], close.loc["2026-10-30"], {}, config["costs"],
         )
         validate_reference_plan(plan, "2026-10-30")
-        after, trades, target = _run_forward_only(prices, config, start="2026-10-26", end="2026-11-02")
-        self.assertEqual(target.loc["2026-11-02"].idxmax(), "159259")
+        after_run, _ = _run_forward_only(prices, config, start="2026-10-26", end="2026-11-02")
+        after, trades = after_run.candidate_equity, after_run.candidate_trades
+        self.assertEqual(after_run.effective_target.loc["2026-11-02"].idxmax(), "159259")
         pd.testing.assert_series_equal(after.loc[:"2026-10-30"], old_equity.loc[:"2026-10-30"])
         pd.testing.assert_frame_equal(trades.loc[trades.date < "2026-11-02"], old_trades.loc[old_trades.date < "2026-11-02"])
         actual = trades.loc[trades.date == "2026-11-02"]
@@ -240,6 +251,7 @@ class ReferenceIntegrationTest(unittest.TestCase):
         from public_ledger.strategy_snapshot import build_snapshot
 
         with patch("config.load_config", return_value=config), patch("config.validate_locked20_fallback_binding"), \
+             patch("config.validate_held_guard_binding"), \
              patch("strategy.load_ohlc", return_value=prices), \
              patch("public_ledger.strategy_snapshot._benchmark_equities", side_effect=lambda series, path: [10000] * len(series)):
             snapshot = build_snapshot()

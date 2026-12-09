@@ -157,6 +157,9 @@ def run_backtest(
     brake_until: int | None = None
     pending_exits: dict[int, str] = {}
     pending_entries: dict[int, float] = {}
+    exit_queue_start: dict[str, dict[str, str]] = {}
+    exit_queue_end: dict[str, dict[str, str]] = {}
+    unfilled_actions: list[dict] = []
     equity_curve: list[float] = []
     exposures: list[float] = []
     trades: list[tuple] = []
@@ -214,6 +217,9 @@ def run_backtest(
         executed_exits: dict[int, str] = {}
         entry_prices.fill(np.nan)
         today = str(close_raw.index[idx].date())
+        exit_queue_start[today] = {
+            codes[col]: reason for col, reason in pending_exits.items()
+        }
         for action in effective_events[today]:
             col = columns[action.code]
             if action.kind == "cash_dividend":
@@ -263,6 +269,20 @@ def run_backtest(
                 if current[col] > 0:
                     execute(col, int(current[col]), "sell", reason, idx)
                 del pending_exits[col]
+            elif current[col] > 0:
+                # 真实退出队列因缺价未成交；保留在队列里，下一可成交日续办。
+                unfilled_actions.append(
+                    {
+                        "date": today,
+                        "code": codes[col],
+                        "side": "sell",
+                        "reason": reason,
+                        "kind": "exit",
+                        "target_weight": 0.0,
+                        "current_shares": int(current[col]),
+                        "blocked_by": "missing_price",
+                    }
+                )
 
         rebalance_today = bool(scheduled[idx]) if scheduled is not None else (idx - start_index) % rebalance_days == rebalance_offset
         entry_today = bool(pending_entries) and not rebalance_today
@@ -276,6 +296,43 @@ def run_backtest(
             for col in blocked:
                 target[col] = 0.0
             opening_equity = cash + float(current @ mark) + outstanding
+            actual_weight = np.divide(
+                current * mark,
+                opening_equity,
+                out=np.zeros(len(codes), dtype=float),
+                where=opening_equity > 0,
+            )
+            lot_weight = np.divide(
+                lot_size * mark,
+                opening_equity,
+                out=np.full(len(codes), np.inf, dtype=float),
+                where=opening_equity > 0,
+            )
+            intended = ((target > 0) & (current == 0)) | ((target <= 0) & (current > 0))
+            intended |= (
+                (target > 0)
+                & (current > 0)
+                & (np.abs(target - actual_weight) > lot_weight * 0.5)
+            )
+            if blocked:
+                intended[list(blocked)] = False
+            for col in np.flatnonzero(intended & ~available).tolist():
+                if target[col] <= 0 or target[col] < actual_weight[col]:
+                    side = "sell"
+                else:
+                    side = "buy"
+                unfilled_actions.append(
+                    {
+                        "date": today,
+                        "code": codes[col],
+                        "side": side,
+                        "reason": "rebalance" if rebalance_today else "close_entry",
+                        "kind": "rebalance",
+                        "target_weight": float(target[col]),
+                        "current_shares": int(current[col]),
+                        "blocked_by": "missing_price",
+                    }
+                )
             desired = current.copy()
             # 重入只补零持仓名额，不借新买入机会重新配平原有仓位。
             adjustable = available if rebalance_today else available & (current == 0) & (target > 0)
@@ -366,6 +423,9 @@ def run_backtest(
             trail_stop = -np.inf if trail_mult is None else trail_high[col] - trail_mult * atr_v[idx, col]
             if price < max(base_stop, trail_stop):
                 pending_exits[col] = "trail_stop" if trail_stop > base_stop else "atr_stop"
+        exit_queue_end[today] = {
+            codes[col]: reason for col, reason in pending_exits.items()
+        }
 
     equity_series = pd.Series(equity_curve, index=close_raw.index[start_index:], name="equity")
     equity_series.attrs.update(
@@ -378,7 +438,8 @@ def run_backtest(
         action_ledger=action_ledger, dividend_cash_received=dividend_cash_received,
         receivables_end=float(sum(receivables.values())), cash_end=float(cash),
         positions_end={code: int(current[column]) for column, code in enumerate(codes)},
-        pending_exit_codes=[codes[column] for column in pending_exits],
+        exit_queue_start=exit_queue_start, exit_queue_end=exit_queue_end,
+        unfilled_actions=unfilled_actions,
     )
     if close_entry_rule is not None:
         equity_series.attrs["pending_close_entries"] = {

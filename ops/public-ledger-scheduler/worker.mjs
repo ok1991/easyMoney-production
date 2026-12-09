@@ -1,4 +1,4 @@
-import calendar from "../../Strategy3/core/exchange-calendar.json" with { type: "json" };
+import calendar from "../../Strategy4/core/exchange-calendar.json" with { type: "json" };
 
 const dispatchUrl = "https://api.github.com/repos/ok1991/easyMoney-production/actions/workflows/public-ledger.yml/dispatches";
 const snapshotUrl = "https://etf.imlam.com/data/public-snapshot.json";
