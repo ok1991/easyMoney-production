@@ -113,6 +113,83 @@ class SnapshotContractTest(unittest.TestCase):
                     write_snapshot(target)
                 self.assertEqual(target.read_bytes(), before)
 
+    def test_same_day_display_only_retry_is_ignored_without_overwrite(self) -> None:
+        current = self._day("2026-10-26")
+        current["next_instruction"] = {
+            "signal_date": "2026-10-26",
+            "execute_date": "2026-10-27",
+            "action": "HOLD",
+            "holding_close": 7.12,
+            "holding_limit": 7.35,
+            "holding_status": "below",
+            "holding_comparison": "strict_greater_than",
+        }
+        current["fills"] = [
+            {
+                "date": "2026-10-26",
+                "code": "601988",
+                "side": "BUY",
+                "quantity": 100,
+                "price": 7.0,
+                "amount": 700.0,
+                "commission": 0.11,
+                "pnl": None,
+            }
+        ]
+        candidate = copy.deepcopy(current)
+        candidate["next_instruction"]["holding_limit"] = 7.36
+        candidate["fills"][0]["intent"] = "RESTORE"
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "history.jsonl"
+            target.write_text(json.dumps(current) + "\n", encoding="utf-8")
+            before = target.read_bytes()
+            with patch("public_ledger.strategy_snapshot.build_snapshot", return_value=candidate):
+                write_snapshot(target)
+                self.assertEqual(target.read_bytes(), before)
+                candidate["fills"][0].update(price=7.01, amount=701.0)
+                with self.assertRaisesRegex(RuntimeError, "同日快照"):
+                    write_snapshot(target)
+                self.assertEqual(target.read_bytes(), before)
+
+    def test_same_day_legacy_position_can_gain_cost_amount_without_overwrite(self) -> None:
+        current = self._day("2026-10-26")
+        current["positions"] = [
+            {
+                "code": "601988",
+                "name": "中国银行",
+                "quantity": 700,
+                "cost_price": 3.380507,
+                "last_price": 3.39,
+                "market_value": 2373.0,
+                "pnl_pct": 0.002808,
+                "pnl_amount": 6.65,
+            }
+        ]
+        current["valuation"].update(
+            cash=310.55, market_value=2373.0, total_equity=2683.55
+        )
+        current["performance"]["series"][-1].update(
+            total_equity=2683.55, drawdown=-0.731645
+        )
+        candidate = copy.deepcopy(current)
+        candidate["positions"][0]["cost_amount"] = 2366.36
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "history.jsonl"
+            target.write_text(json.dumps(current) + "\n", encoding="utf-8")
+            before = target.read_bytes()
+            with patch("public_ledger.strategy_snapshot.build_snapshot", return_value=candidate):
+                write_snapshot(target)
+                self.assertEqual(target.read_bytes(), before)
+                candidate["positions"][0].update(
+                    cost_price=3.38,
+                    cost_amount=2366.0,
+                    pnl_amount=7.0,
+                    pnl_pct=0.002959,
+                )
+                with self.assertRaisesRegex(RuntimeError, "同日快照"):
+                    write_snapshot(target)
+                self.assertEqual(target.read_bytes(), before)
+
     def test_missing_published_history_does_not_reset_or_write_output(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

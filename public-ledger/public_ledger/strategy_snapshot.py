@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -59,6 +60,74 @@ def _trade_amounts(row: Any) -> tuple[Decimal, Decimal]:
     return amount, commission
 
 
+def _public_price(value: Any) -> float | None:
+    """Keep the guard's original precision; rounding belongs to page display."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def _holding_reference(
+    instruction: dict[str, Any], config: dict[str, Any]
+) -> dict[str, Any]:
+    """Expose the same qfq close and strict stretch boundary used by the guard."""
+    guard = instruction.get("guard")
+    held = instruction.get("held")
+    if not held or not isinstance(guard, dict):
+        return {}
+    action = str(instruction.get("action") or "").upper()
+    code = str(instruction.get("code") or "")
+    reason = str(guard.get("reason") or "")
+    # 保护只监控实际持有的同一标的；换仓、原退出和优先退出不展示无关边界。
+    if (
+        code != held
+        or action not in {"HOLD", "REDUCE", "RESTORE"}
+        or reason in {"priority_exit", "exit", "switch", "layer_not_protected"}
+    ):
+        return {}
+    layers = tuple(str(item) for item in config["held_stretch_guard"]["layers"])
+    if str(guard.get("layer") or "") not in layers:
+        # 2号补位层不适用持有期保护，页面也不展示不相关的边界。
+        return {}
+    comparison = str(guard.get("comparison") or "strict_greater_than")
+    if comparison != "strict_greater_than":
+        raise RuntimeError("持有期保护比较口径不一致")
+    close = _public_price(guard.get("close"))
+    limit = _public_price(guard.get("threshold"))
+    if not bool(guard.get("valid")) or close is None or limit is None:
+        return {
+            "holding_close": None,
+            "holding_limit": None,
+            "holding_status": "missing",
+            "holding_comparison": comparison,
+        }
+    if bool(guard.get("active")):
+        status = "above"
+    elif bool(guard.get("equal_boundary")):
+        status = "equal"
+    else:
+        status = "below"
+    # 归一化浮点噪声到 12 位；若舍入抹掉严格大小关系，则退回策略原值。
+    rounded_close = round(close, 12)
+    rounded_limit = round(limit, 12)
+    if (
+        status == "above" and rounded_close <= rounded_limit
+    ) or (
+        status == "below" and rounded_close >= rounded_limit
+    ):
+        rounded_close, rounded_limit = close, limit
+    return {
+        "holding_close": rounded_close,
+        "holding_limit": rounded_limit,
+        "holding_status": status,
+        "holding_comparison": comparison,
+    }
+
+
 def _open_buy_costs(
     trades: Any, asof: str
 ) -> dict[str, tuple[int, Decimal]]:
@@ -105,9 +174,12 @@ def _position_rows(
         price = float(close.at[asof, code])
         market_value = _money(price * quantity)
         open_quantity, open_cost = open_costs.get(code, (0, Decimal("0")))
+        cost_matches = open_quantity == quantity and open_cost > 0
+        # 财务口径从未舍入的 FIFO 成本计算；总额只按分展示，不能反过来改变单价与盈亏。
+        cost_amount = _money(open_cost) if cost_matches else None
         cost_price = (
             position_cost_price(open_cost, quantity)
-            if open_quantity == quantity
+            if cost_matches
             else None
         )
         rows.append(
@@ -115,17 +187,18 @@ def _position_rows(
                 "code": code,
                 "name": names.get(code, ""),
                 "quantity": quantity,
+                "cost_amount": cost_amount,
                 "cost_price": cost_price,
                 "last_price": round(price, 6),
                 "market_value": market_value,
                 "pnl_pct": (
                     position_pnl_pct(market_value, open_cost)
-                    if open_quantity == quantity
+                    if cost_matches
                     else None
                 ),
                 "pnl_amount": (
                     position_pnl_amount(market_value, open_cost)
-                    if open_quantity == quantity
+                    if cost_matches
                     else None
                 ),
             }
@@ -133,10 +206,32 @@ def _position_rows(
     return sorted(rows, key=lambda row: row["market_value"], reverse=True)
 
 
-def _visible_fills(trades: Any, names: dict[str, str], cutoff: str) -> list[dict[str, Any]]:
+def _fill_intent(
+    evaluation: dict[str, Any] | None, code: str, side: str
+) -> str | None:
+    if not evaluation:
+        return None
+    action = str(evaluation.get("action") or "").upper()
+    held = str(evaluation.get("held") or "")
+    if action == "REDUCE" and side == "SELL" and code == held:
+        return "REDUCE"
+    if action == "RESTORE" and side == "BUY" and code == held:
+        return "RESTORE"
+    return None
+
+
+def _visible_fills(
+    trades: Any,
+    names: dict[str, str],
+    cutoff: str,
+    evaluations: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     if trades.empty:
         return rows
+    evaluations_by_date = {
+        str(row.get("date")): row for row in (evaluations or [])
+    }
     frame = trades.copy()
     frame["date"] = frame["date"].astype(str)
     frame["_source_order"] = range(len(frame))
@@ -155,19 +250,23 @@ def _visible_fills(trades: Any, names: dict[str, str], cutoff: str) -> list[dict
             )
             pnl = realized[0] if realized is not None else None
         if str(row.date) >= cutoff:
-            rows.append(
-                {
-                    "date": str(row.date),
-                    "code": str(row.code),
-                    "name": names.get(str(row.code), ""),
-                    "side": side,
-                    "quantity": quantity,
-                    "price": round(float(row.price), 6),
-                    "amount": float(amount),
-                    "commission": float(commission),
-                    "pnl": float(pnl) if pnl is not None else None,
-                }
+            item = {
+                "date": str(row.date),
+                "code": str(row.code),
+                "name": names.get(str(row.code), ""),
+                "side": side,
+                "quantity": quantity,
+                "price": round(float(row.price), 6),
+                "amount": float(amount),
+                "commission": float(commission),
+                "pnl": float(pnl) if pnl is not None else None,
+            }
+            intent = _fill_intent(
+                evaluations_by_date.get(str(row.date)), str(row.code), side
             )
+            if intent is not None:
+                item["intent"] = intent
+            rows.append(item)
     return sort_public_fills(rows)
 
 
@@ -352,7 +451,9 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
         raise RuntimeError("Strategy4现金、持仓市值和总资产不一致")
 
     code = instruction.get("code")
-    visible_fills = _visible_fills(trades, names, cutoff)
+    visible_fills = _visible_fills(
+        trades, names, cutoff, getattr(guard_run, "evaluations", None)
+    )
     plan = build_reference_plan(
         {"signal_date": instruction["asof"], "execute_date": instruction["next_session"],
          "action": instruction["action"], "code": code, "name": names.get(code, "") if code else None},
@@ -360,6 +461,7 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
         target_weight=float(instruction["target_weight"]),
         receivables=float(equity.attrs.get("receivables_end", 0.0)),
     )
+    plan.update(_holding_reference(instruction, config))
     if asof_day >= REFERENCE_SIGNAL_CUTOVER:
         review_date = next_scheduled_review_date(
             close.loc[config["window"]["start"]:asof].index,

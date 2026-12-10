@@ -204,6 +204,175 @@ class SnapshotValidationTest(unittest.TestCase):
         ]
         validate_snapshot_history([previous, current])
 
+    def test_holding_reference_cost_amount_and_fill_intent_pass(self) -> None:
+        payload = copy.deepcopy(self.latest)
+        payload["positions"][0]["cost_amount"] = 9689.45
+        payload["next_instruction"].update(
+            holding_close=7.12,
+            holding_limit=7.35,
+            holding_status="below",
+            holding_comparison="strict_greater_than",
+        )
+        payload["fills"][0]["intent"] = "RESTORE"
+        validate_public_payload(payload)
+
+        payload = copy.deepcopy(self.latest)
+        payload["next_instruction"].update(
+            holding_close=7.35,
+            holding_limit=7.35,
+            holding_status="equal",
+            holding_comparison="strict_greater_than",
+        )
+        validate_public_payload(payload)
+
+    def test_invalid_holding_reference_and_fill_intent_are_rejected(self) -> None:
+        payload = copy.deepcopy(self.latest)
+        payload["next_instruction"].update(holding_close=7.12)
+        with self.assertRaisesRegex(RuntimeError, "必须同时提供"):
+            validate_public_payload(payload)
+
+        payload = copy.deepcopy(self.latest)
+        payload["next_instruction"].update(
+            holding_close=7.12,
+            holding_limit=7.35,
+            holding_status="below",
+            holding_comparison="greater_than",
+        )
+        with self.assertRaisesRegex(RuntimeError, "严格大于"):
+            validate_public_payload(payload)
+
+        for status, close, limit, message in (
+            ("unknown", 7.12, 7.35, "状态无效"),
+            ("missing", 7.12, 7.35, "不得提供"),
+            ("above", 7.1, 7.35, "不一致"),
+            ("below", 7.4, 7.35, "不一致"),
+            ("equal", 7.4, 7.35, "不一致"),
+            ("above", 7.35, 7.35, "不一致"),
+            ("below", 7.35, 7.35, "不一致"),
+        ):
+            payload = copy.deepcopy(self.latest)
+            payload["next_instruction"].update(
+                holding_close=close,
+                holding_limit=limit,
+                holding_status=status,
+                holding_comparison="strict_greater_than",
+            )
+            with self.subTest(status=status), self.assertRaisesRegex(RuntimeError, message):
+                validate_public_payload(payload)
+
+        for intent, side, message in (
+            ("UNKNOWN", "SELL", "入账类型无效"),
+            ("REDUCE", "BUY", "减仓入账必须为卖出"),
+            ("RESTORE", "SELL", "加仓恢复入账必须为买入"),
+        ):
+            payload = copy.deepcopy(self.latest)
+            payload["fills"][0].update(intent=intent, side=side)
+            with self.subTest(intent=intent), self.assertRaisesRegex(RuntimeError, message):
+                validate_public_payload(payload)
+
+    def test_cost_amount_must_agree_with_cost_price_and_pnl(self) -> None:
+        for cost_amount, drop_cost_price, message in (
+            (9600.0, False, "持仓成本与成本价"),
+            (9700.0, True, "成本与盈亏金额"),
+        ):
+            payload = copy.deepcopy(self.latest)
+            payload["positions"][0]["cost_amount"] = cost_amount
+            if drop_cost_price:
+                payload["positions"][0].pop("cost_price")
+            with self.subTest(cost_amount=cost_amount), self.assertRaisesRegex(RuntimeError, message):
+                validate_public_payload(payload)
+
+    def test_new_fill_intent_and_historical_label_are_allowed(self) -> None:
+        current = self._next_snapshot()
+        current["fills"].append(
+            {
+                "date": "2026-10-29",
+                "code": "601988",
+                "side": "SELL",
+                "quantity": 100,
+                "price": 7.0,
+                "amount": 700.0,
+                "commission": 0.11,
+                "pnl": 0.0,
+                "intent": "REDUCE",
+            }
+        )
+        validate_snapshot_history([self.latest, current])
+
+        changed = self._next_snapshot()
+        changed["fills"][0]["intent"] = "RESTORE"
+        validate_snapshot_history([self.latest, changed])
+        changed["fills"][0]["pnl"] = 0
+        with self.assertRaisesRegex(RuntimeError, "历史成交发生变化"):
+            validate_snapshot_history([self.latest, changed])
+
+    def test_historical_fill_may_gain_label_but_not_lose_published_label(self) -> None:
+        current = self._next_snapshot()
+        current["fills"][0]["intent"] = "RESTORE"
+        validate_snapshot_history([self.latest, current])
+
+        published = copy.deepcopy(self.latest)
+        published["fills"][0]["intent"] = "RESTORE"
+        removed = self._next_snapshot()
+        with self.assertRaisesRegex(RuntimeError, "历史成交发生变化"):
+            validate_snapshot_history([published, removed])
+
+    def test_historical_sell_may_gain_reduce_label(self) -> None:
+        previous = copy.deepcopy(self.latest)
+        previous["fills"][0].update(side="SELL", pnl=0.0)
+        current = copy.deepcopy(previous)
+        current["account"]["as_of"] = current["valuation"]["date"] = "2026-10-29"
+        point = copy.deepcopy(current["performance"]["series"][-1])
+        point["date"] = "2026-10-29"
+        current["performance"]["series"].append(point)
+        current["performance"]["period_end"] = "2026-10-29"
+        current["fills"][0]["intent"] = "REDUCE"
+        validate_snapshot_history([previous, current])
+
+    def test_rounded_equal_holding_boundary_is_accepted(self) -> None:
+        payload = copy.deepcopy(self.latest)
+        payload["next_instruction"].update(
+            holding_close=3.99,
+            holding_limit=3.9899999999999993,
+            holding_status="equal",
+            holding_comparison="strict_greater_than",
+        )
+        validate_public_payload(payload)
+
+    def test_near_boundary_above_and_below_keep_original_precision(self) -> None:
+        for status, close, limit in (
+            ("above", 3.9901, 3.99009975),
+            ("below", 3.9899, 3.98990025),
+        ):
+            payload = copy.deepcopy(self.latest)
+            payload["next_instruction"].update(
+                holding_close=close,
+                holding_limit=limit,
+                holding_status=status,
+                holding_comparison="strict_greater_than",
+            )
+            with self.subTest(status=status):
+                validate_public_payload(payload)
+
+    def test_cost_amount_rounding_does_not_change_unit_cost_metrics(self) -> None:
+        payload = copy.deepcopy(self.latest)
+        payload["positions"][0].update(
+            quantity=700,
+            cost_amount=2366.36,
+            cost_price=3.380507,
+            last_price=3.39,
+            market_value=2373.0,
+            pnl_pct=0.002808,
+            pnl_amount=6.65,
+        )
+        payload["valuation"].update(
+            market_value=2373.0, total_equity=2683.55
+        )
+        payload["performance"]["series"][-1].update(
+            total_equity=2683.55, drawdown=-0.735312
+        )
+        validate_public_payload(payload)
+
 
 if __name__ == "__main__":
     unittest.main()

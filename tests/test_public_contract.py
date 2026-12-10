@@ -72,7 +72,21 @@ class PublicContractTests(unittest.TestCase):
                     "model": "STANDARD_10000",
                 },
                 "valuation": {"cash": 100.0, "market_value": 0.0, "total_equity": 100.0},
-                "positions": [],
+                "positions": [
+                    {
+                        "code": "601988",
+                        "quantity": 1400,
+                        "cost_amount": 9689.45,
+                        "cost_price": 6.921036,
+                    }
+                ],
+                "next_instruction": {
+                    "holding_close": 7.12,
+                    "holding_limit": 7.35,
+                    "holding_status": "below",
+                    "holding_comparison": "strict_greater_than",
+                },
+                "fills": [{"side": "SELL", "intent": "REDUCE"}],
             }
         )
 

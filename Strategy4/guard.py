@@ -139,13 +139,15 @@ def stretch_masks(ohlc: dict[str, pd.DataFrame], config: dict[str, Any]) -> Stre
     threshold = ma * (1.0 + max_stretch)
     stretch = clean / ma - 1.0
     valid = clean.notna() & ma.notna() & threshold.notna() & clean.gt(0) & ma.gt(0)
-    triggered = valid & clean.gt(threshold)
-    equal = valid & ~triggered & np.isclose(
+    # 先识别浮点噪声内的等边界，再判严格大于；否则 3.99 与 3.9899999999999993
+    # 会被 gt 误判为突破，公开层舍入后却变成相等的两个数。
+    equal = valid & np.isclose(
         clean.to_numpy(dtype=float),
         threshold.to_numpy(dtype=float),
         rtol=0.0,
         atol=1e-12,
     )
+    triggered = valid & clean.gt(threshold) & ~equal
 
     def shifted(frame: pd.DataFrame) -> pd.DataFrame:
         return frame.shift(1, fill_value=False)

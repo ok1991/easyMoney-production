@@ -110,9 +110,30 @@ def validate_public_payload(
         position_total += value
         pnl = None if row.get("pnl_amount") is None else _number(row["pnl_amount"], f"{label}盈亏金额")
         pnl_pct = None if row.get("pnl_pct") is None else _number(row["pnl_pct"], f"{label}盈亏百分比")
-        if row.get("cost_price") is not None:
-            cost = _number(row["cost_price"], f"{label}成本价", positive=True)
-            total_cost = quantity * cost
+        cost_amount = (
+            None
+            if row.get("cost_amount") is None
+            else _number(row["cost_amount"], f"{label}持仓成本", positive=True)
+        )
+        cost_price = (
+            None
+            if row.get("cost_price") is None
+            else _number(row["cost_price"], f"{label}成本价", positive=True)
+        )
+        # 单价是财务口径的锚点；总额仅按分展示，舍入差不能反向改变盈亏。
+        total_cost = None
+        if cost_price is not None:
+            total_cost = quantity * cost_price
+            if cost_amount is not None:
+                _equal(
+                    cost_amount,
+                    total_cost,
+                    f"{label}持仓成本与成本价",
+                    CENT + quantity * PRICE_TOLERANCE,
+                )
+        elif cost_amount is not None:
+            total_cost = cost_amount
+        if total_cost is not None:
             if pnl is not None:
                 _equal(pnl, value - total_cost, f"{label}成本与盈亏金额", CENT + quantity * PRICE_TOLERANCE)
             if pnl_pct is not None:
@@ -137,6 +158,14 @@ def validate_public_payload(
         _equal(amount, quantity * price, f"{label}数量、价格与金额", CENT + quantity * PRICE_TOLERANCE)
         if row.get("pnl") is not None:
             _number(row["pnl"], f"{label}已实现盈亏")
+        intent = row.get("intent")
+        if intent is not None:
+            if intent not in {"REDUCE", "RESTORE"}:
+                raise RuntimeError(f"{label}入账类型无效")
+            if intent == "REDUCE" and row.get("side") != "SELL":
+                raise RuntimeError(f"{label}减仓入账必须为卖出")
+            if intent == "RESTORE" and row.get("side") != "BUY":
+                raise RuntimeError(f"{label}加仓恢复入账必须为买入")
 
     series = performance.get("series")
     if not isinstance(series, list) or not series:
@@ -166,8 +195,40 @@ def validate_public_payload(
         review_date = plan.get("next_primary_review_date")
         if review_date is not None and _day(review_date, "下次定期复核日") <= as_of:
             raise RuntimeError("下次定期复核日必须晚于账户日期")
+        validate_holding_reference(plan)
         if "legs" in plan:
             validate_reference_plan(plan, as_of)
+
+
+def validate_holding_reference(plan: dict[str, Any]) -> None:
+    holding_fields = (
+        "holding_close",
+        "holding_limit",
+        "holding_status",
+        "holding_comparison",
+    )
+    present = [field for field in holding_fields if field in plan]
+    if not present:
+        return
+    if len(present) != len(holding_fields):
+        raise RuntimeError("适用持仓边界字段必须同时提供")
+    if plan.get("holding_comparison") != "strict_greater_than":
+        raise RuntimeError("适用持仓拉伸边界必须使用严格大于判定")
+    status = plan.get("holding_status")
+    if status not in {"above", "equal", "below", "missing"}:
+        raise RuntimeError("适用持仓拉伸状态无效")
+    if status == "missing":
+        if plan.get("holding_close") is not None or plan.get("holding_limit") is not None:
+            raise RuntimeError("缺行情时不得提供拉伸边界数值")
+        return
+    close = _number(plan.get("holding_close"), "适用持仓前复权收盘", positive=True)
+    limit = _number(plan.get("holding_limit"), "适用持仓拉伸边界", positive=True)
+    if status == "above" and close <= limit:
+        raise RuntimeError("适用持仓拉伸状态与收盘、边界不一致")
+    if status == "below" and close >= limit:
+        raise RuntimeError("适用持仓拉伸状态与收盘、边界不一致")
+    if status == "equal" and abs(close - limit) > PRICE_TOLERANCE:
+        raise RuntimeError("适用持仓拉伸状态与收盘、边界不一致")
 
 
 def validate_reference_plan(plan: dict[str, Any], as_of: str) -> None:
@@ -176,6 +237,7 @@ def validate_reference_plan(plan: dict[str, Any], as_of: str) -> None:
     action = plan.get("action")
     if action not in {"BUY", "SELL", "HOLD", "CASH", "REDUCE", "RESTORE"}:
         raise RuntimeError("模型计划动作无效")
+    validate_holding_reference(plan)
     if _day(plan.get("signal_date"), "计划信号日") != as_of:
         raise RuntimeError("计划信号日与账户日期不一致")
     if _day(plan.get("execute_date"), "计划执行日") <= as_of:
@@ -243,18 +305,68 @@ def _cutoff(as_of: str, launch_date: str) -> str:
     return max(launch_date, (date.fromisoformat(as_of) - timedelta(days=365)).isoformat())
 
 
+_DISPLAY_ONLY_POSITION_FIELDS = ("cost_amount",)
+_DISPLAY_ONLY_FILL_FIELDS = ("intent",)
+_DISPLAY_ONLY_PLAN_FIELDS = (
+    "holding_close",
+    "holding_limit",
+    "holding_status",
+    "holding_comparison",
+)
+
+
+def snapshot_without_display_only_fields(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Clone a snapshot without optional display additions for idempotence checks."""
+    value = json.loads(json.dumps(snapshot, ensure_ascii=False, allow_nan=False))
+    for row in value.get("positions") or []:
+        if isinstance(row, dict):
+            for field in _DISPLAY_ONLY_POSITION_FIELDS:
+                row.pop(field, None)
+    for row in value.get("fills") or []:
+        if isinstance(row, dict):
+            for field in _DISPLAY_ONLY_FILL_FIELDS:
+                row.pop(field, None)
+    plan = value.get("next_instruction")
+    if isinstance(plan, dict):
+        for field in _DISPLAY_ONLY_PLAN_FIELDS:
+            plan.pop(field, None)
+    return value
+
+
+def _fill_financial_key(fill: dict[str, Any]) -> str:
+    value = {key: item for key, item in fill.items() if key != "intent"}
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def _fill_label_key(fill: dict[str, Any]) -> str:
+    return json.dumps(fill, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
 def _assert_unchanged(previous: dict[str, Any], current: dict[str, Any], launch_date: str) -> None:
     last_day = previous["account"]["as_of"]
     cutoff = max(_cutoff(last_day, launch_date), _cutoff(current["account"]["as_of"], launch_date))
 
-    def fills(row: dict[str, Any]) -> Counter[str]:
-        # 同日可有多笔相同成交，保留重数；不能用 set 掩盖成交丢失或重复。
-        return Counter(
-            json.dumps(fill, ensure_ascii=False, sort_keys=True, allow_nan=False)
-            for fill in row["fills"] if cutoff <= fill["date"] <= last_day
-        )
+    def fills(row: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            fill for fill in row["fills"]
+            if cutoff <= fill["date"] <= last_day
+        ]
 
-    if fills(previous) != fills(current):
+    previous_fills = fills(previous)
+    current_fills = fills(current)
+    # 同日可有多笔相同成交，保留重数；不能用 set 掩盖成交丢失或重复。
+    if Counter(map(_fill_financial_key, previous_fills)) != Counter(
+        map(_fill_financial_key, current_fills)
+    ):
+        raise RuntimeError("已发布历史成交发生变化，停止发布；请核实复权或公司行动并显式更正")
+    # 已发布标签不能删除或改写；旧版本未带标签的同笔成交允许在后续快照补标签。
+    published_labels = Counter(
+        _fill_label_key(fill) for fill in previous_fills if "intent" in fill
+    )
+    current_labels = Counter(
+        _fill_label_key(fill) for fill in current_fills if "intent" in fill
+    )
+    if published_labels - current_labels:
         raise RuntimeError("已发布历史成交发生变化，停止发布；请核实复权或公司行动并显式更正")
     old_points = [point for point in previous["performance"]["series"] if cutoff <= point["date"] <= last_day]
     new_points = [point for point in current["performance"]["series"] if cutoff <= point["date"] <= last_day]

@@ -81,6 +81,76 @@ class StretchMaskTests(unittest.TestCase):
         masks = stretch_masks(data, _config())
         self.assertTrue(bool(masks.raw_condition.at[date, "601988"]))
 
+    def test_float_near_boundary_is_equal_not_triggered_for_both_layers(self) -> None:
+        config = {
+            "locked_daily": {"trend_fast": 60, "max_stretch": 0.30},
+            "third_choice": {
+                "code": "601988",
+                "ma_exit": 20,
+                "entry_ma20_stretch_max": 0.05,
+            },
+        }
+        main_exact = 76.7 / 58.7 * 10.0
+        main_near = np.nextafter(main_exact, np.inf)
+        bank_equal = [3.80] * 40 + [3.61] + [3.80] * 18 + [3.99]
+
+        data = _ohlc([10.0] * 59 + [main_near], bank_equal)
+        masks = stretch_masks(data, config)
+        date = data["close"].index[-1]
+        self.assertGreater(
+            float(masks.raw_close.at[date, "AAA"]),
+            float(masks.raw_threshold.at[date, "AAA"]),
+        )
+        self.assertFalse(bool(masks.raw_condition.at[date, "AAA"]))
+        self.assertTrue(bool(masks.raw_equal.at[date, "AAA"]))
+        self.assertGreater(
+            float(masks.raw_close.at[date, "601988"]),
+            float(masks.raw_threshold.at[date, "601988"]),
+        )
+        self.assertFalse(bool(masks.raw_condition.at[date, "601988"]))
+        self.assertTrue(bool(masks.raw_equal.at[date, "601988"]))
+
+        for delta, condition, equal in (
+            (0.01, True, False),
+            (-0.01, False, False),
+        ):
+            main = [10.0] * 59 + [main_near + delta]
+            bank = [*bank_equal[:-1], bank_equal[-1] + delta]
+            masks = stretch_masks(_ohlc(main, bank), config)
+            for code in ("AAA", "601988"):
+                self.assertEqual(
+                    bool(masks.raw_condition.at[date, code]), condition, code
+                )
+                self.assertEqual(bool(masks.raw_equal.at[date, code]), equal, code)
+
+    def test_bank_near_boundary_above_and_below_stay_strict(self) -> None:
+        config = {
+            "locked_daily": {"trend_fast": 60, "max_stretch": 0.30},
+            "third_choice": {
+                "code": "601988",
+                "ma_exit": 20,
+                "entry_ma20_stretch_max": 0.05,
+            },
+        }
+        cases = (
+            ([3.80] * 40 + [3.6118] + [3.80] * 18 + [3.9901], True, 3.99009975),
+            ([3.80] * 40 + [3.6082] + [3.80] * 18 + [3.9899], False, 3.98990025),
+        )
+        for bank, condition, expected_limit in cases:
+            data = _ohlc([10.0] * 60, bank)
+            masks = stretch_masks(data, config)
+            date = data["close"].index[-1]
+            self.assertTrue(bool(masks.raw_valid.at[date, "601988"]))
+            self.assertEqual(
+                bool(masks.raw_condition.at[date, "601988"]), condition
+            )
+            self.assertFalse(bool(masks.raw_equal.at[date, "601988"]))
+            self.assertAlmostEqual(
+                float(masks.raw_threshold.at[date, "601988"]),
+                expected_limit,
+                places=12,
+            )
+
     def test_condition_is_shifted_to_execution_day(self) -> None:
         exact = 10.0 * 1.3 / 0.7
         data = _ohlc([10.0, 10.0, exact + 0.01, 10.0])

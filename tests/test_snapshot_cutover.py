@@ -83,7 +83,7 @@ class SnapshotCutoverTest(unittest.TestCase):
                     "close": 4.0 + np.arange(len(close)) * 0.001,
                 }
             ).to_parquet(benchmark)
-            for asof in ("2026-12-08", "2026-12-09", "2026-12-10"):
+            for asof in ("2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"):
                 with (
                     patch(
                         "strategy.load_ohlc",
@@ -104,6 +104,11 @@ class SnapshotCutoverTest(unittest.TestCase):
         self.assertEqual(before["next_instruction"]["legs"], [])
         self.assertEqual(instructions[0]["guard"]["reason"], "pre_cutover")
         self.assertNotIn("仍在保护状态", instructions[0]["reason"])
+        self.assertEqual(before["next_instruction"]["holding_status"], "above")
+        self.assertGreater(
+            before["next_instruction"]["holding_close"],
+            before["next_instruction"]["holding_limit"],
+        )
 
         # 切换日收盘信号对应 2026-12-10 执行日：单腿 REDUCE 至 25%。
         cutover = history[1]
@@ -117,6 +122,10 @@ class SnapshotCutoverTest(unittest.TestCase):
         )
         self.assertIsNone(cutover["next_instruction"]["buy_budget"])
         self.assertEqual(instructions[1]["guard"]["reason"], "stretched")
+        self.assertEqual(cutover["next_instruction"]["holding_status"], "above")
+        self.assertEqual(
+            cutover["next_instruction"]["holding_comparison"], "strict_greater_than"
+        )
 
         # 12-10 开盘完成减仓，收盘拉伸解除，下一开盘单腿 RESTORE 回原权重。
         restored = history[2]
@@ -132,8 +141,53 @@ class SnapshotCutoverTest(unittest.TestCase):
             [("BUY", "601988", reduce_legs[0]["quantity"])],
         )
         self.assertEqual(instructions[2]["guard"]["reason"], "not_stretched")
+        self.assertEqual(restored["next_instruction"]["holding_status"], "below")
+        reduced_position = restored["positions"][0]
+        self.assertEqual(reduced_position["quantity"], 800)
+        self.assertEqual(reduced_position["cost_amount"], 2253.39)
+        self.assertEqual(reduced_position["cost_price"], 2.816743)
+        self.assertAlmostEqual(
+            reduced_position["cost_amount"],
+            reduced_position["quantity"] * reduced_position["cost_price"],
+            places=2,
+        )
+        reduce_fill = next(
+            fill for fill in restored["fills"]
+            if fill["date"] == "2026-12-10" and fill["side"] == "SELL"
+        )
+        self.assertEqual(reduce_fill["intent"], "REDUCE")
 
-        # 三日串接必须通过公开契约、上线日校验与已发布历史零漂移校验。
+        # 12-11 开盘完成加仓恢复，实际入账成交与普通买卖区分。
+        restored_fill_day = history[3]
+        self.assertEqual(restored_fill_day["account"]["as_of"], "2026-12-11")
+        self.assertEqual(
+            [(row["code"], row["quantity"]) for row in restored_fill_day["positions"]],
+            [("601988", 3500)],
+        )
+        restore_fill = next(
+            fill for fill in restored_fill_day["fills"]
+            if fill["date"] == "2026-12-11" and fill["side"] == "BUY"
+        )
+        self.assertEqual(restore_fill["intent"], "RESTORE")
+        self.assertEqual(
+            [fill["intent"] for fill in restored_fill_day["fills"] if "intent" in fill],
+            ["RESTORE", "REDUCE"],
+        )
+        restored_position = restored_fill_day["positions"][0]
+        self.assertAlmostEqual(
+            restored_position["cost_amount"],
+            reduced_position["cost_amount"]
+            + restore_fill["amount"]
+            + restore_fill["commission"],
+            places=2,
+        )
+        self.assertAlmostEqual(
+            restored_position["cost_amount"],
+            restored_position["quantity"] * restored_position["cost_price"],
+            places=2,
+        )
+
+        # 四日串接必须通过公开契约、上线日校验与已发布历史零漂移校验。
         validate_snapshot_history(history)
 
 
