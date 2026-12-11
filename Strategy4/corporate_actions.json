@@ -1,1 +1,15 @@
-[]
+[
+  {
+    "action_id": "601988-2026-12-11-cash-dividend",
+    "code": "601988",
+    "kind": "cash_dividend",
+    "record_date": "2026-12-10",
+    "effective_date": "2026-12-11",
+    "known_date": "2026-12-06",
+    "source_ids": [
+      "https://www.boc.cn/investor/ir5/202612/t20261205_25710559.html"
+    ],
+    "cash_per_share": "0.1190",
+    "payment_date": "2026-12-11"
+  }
+]
