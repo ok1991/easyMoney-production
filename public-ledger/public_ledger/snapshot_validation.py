@@ -231,6 +231,73 @@ def validate_holding_reference(plan: dict[str, Any]) -> None:
         raise RuntimeError("适用持仓拉伸状态与收盘、边界不一致")
 
 
+def validate_holding_bars(payload: dict[str, Any], snapshot: dict[str, Any]) -> None:
+    """Validate the standalone holding K-line payload against its snapshot."""
+    if not isinstance(payload, dict):
+        raise RuntimeError("持仓K线必须是 JSON object")
+    assert_public_contract(payload, context="持仓K线")
+    account = snapshot.get("account") if isinstance(snapshot, dict) else None
+    positions = snapshot.get("positions") if isinstance(snapshot, dict) else None
+    if not isinstance(account, dict) or not isinstance(positions, list):
+        raise RuntimeError("持仓K线缺少对应快照")
+    as_of = _day(payload.get("as_of"), "K线日期")
+    if as_of != _day(account.get("as_of"), "账户日期"):
+        raise RuntimeError("K线日期与账户日期不一致")
+    if payload.get("price_basis") != "qfq":
+        raise RuntimeError("K线复权口径必须为 qfq")
+    if payload.get("window_days") != 60:
+        raise RuntimeError("K线窗口必须为 60 个交易日")
+    bars = payload.get("bars")
+    if not isinstance(bars, list):
+        raise RuntimeError("K线 bars 必须是数组")
+    if not positions:
+        if payload.get("code") is not None or payload.get("name") is not None or bars:
+            raise RuntimeError("空仓时 K 线必须为空")
+        return
+    code = _code(payload, "K线")
+    if code != positions[0].get("code"):
+        raise RuntimeError("K线代码与持仓标的不一致")
+    if not 1 <= len(bars) <= 60:
+        raise RuntimeError("K线数量必须在 1..60")
+
+    previous = ""
+    ma_started = False
+    for index, bar in enumerate(bars, start=1):
+        label = f"K线第 {index} 根"
+        if not isinstance(bar, dict):
+            raise RuntimeError(f"{label}格式无效")
+        day = _day(bar.get("date"), f"{label}日期")
+        if day <= previous:
+            raise RuntimeError("K线日期必须严格递增")
+        previous = day
+        open_price = _number(bar.get("open"), f"{label}开盘", positive=True)
+        high = _number(bar.get("high"), f"{label}最高", positive=True)
+        low = _number(bar.get("low"), f"{label}最低", positive=True)
+        close = _number(bar.get("close"), f"{label}收盘", positive=True)
+        if high < low or high < max(open_price, close) or low > min(open_price, close):
+            raise RuntimeError(f"{label}OHLC 不合法")
+        _number(bar.get("volume"), f"{label}成交量", minimum=Decimal(0))
+        if "ma20" not in bar or "vol_ma20" not in bar:
+            raise RuntimeError(f"{label}缺少均线字段")
+        ma20 = bar.get("ma20")
+        vol_ma20 = bar.get("vol_ma20")
+        if (ma20 is None) != (vol_ma20 is None):
+            raise RuntimeError(f"{label}双均线必须同时存在或同时为空")
+        if ma20 is None:
+            # 前复权历史不足 20 日时，前导均线允许为空；一旦开始则不得再缺失。
+            if ma_started:
+                raise RuntimeError(f"{label}均线不得在已开始后缺失")
+            continue
+        _number(ma20, f"{label}MA20", positive=True)
+        _number(vol_ma20, f"{label}量能MA20", minimum=Decimal(0))
+        ma_started = True
+
+    if previous != as_of:
+        raise RuntimeError("K线末日必须等于账户日期")
+    if not ma_started and len(bars) >= 20:
+        raise RuntimeError("K线均线缺失")
+
+
 def validate_reference_plan(plan: dict[str, Any], as_of: str) -> None:
     if plan.get("basis") != "RAW_CLOSE_ESTIMATE" or plan.get("quantity") is not None:
         raise RuntimeError("模型计划必须标明收盘估算，不得冒充最终数量")

@@ -53,13 +53,14 @@ class ProductionWorkflowTest(unittest.TestCase):
             with self.subTest(step=step):
                 self.assertIn("if: steps.gate.outputs.publish == 'true'", self._step(step))
 
-    def test_publish_scope_is_only_the_public_snapshot(self) -> None:
+    def test_publish_scope_is_only_the_public_snapshot_and_holding_bars(self) -> None:
         publish = self._step("Publish public snapshot only")
-        self.assertIn("git add -- state/public-snapshots.jsonl", publish)
         self.assertIn(
-            'if [ "$published" != "state/public-snapshots.jsonl" ]',
+            "git add -- state/public-snapshots.jsonl state/holding-bars.json",
             publish,
         )
+        self.assertIn("state/holding-bars.json", publish)
+        self.assertIn('case "$path" in', publish)
         self.assertNotIn("Strategy4", publish)
         self.assertNotIn("git add -A", publish)
         self.assertIn("git push origin HEAD:main", publish)
@@ -71,6 +72,21 @@ class ProductionWorkflowTest(unittest.TestCase):
         self.assertLess(self.text.index("Checkout easyMoney publish target"), self.text.index("Build forward-only public snapshot"))
         self.assertLess(self.text.index("Build forward-only public snapshot"), self.text.index("Stage and validate public snapshot"))
         self.assertIn("validate_snapshot_history(rows)", self._step("Validate publish payload"))
+        self.assertIn(
+            "validate_holding_bars(holding, rows[-1])",
+            self._step("Validate publish payload"),
+        )
+
+    def test_staging_allows_only_public_snapshot_and_holding_bars(self) -> None:
+        stage = self._step("Stage and validate public snapshot")
+        self.assertIn(
+            'cp "$GITHUB_WORKSPACE/public-ledger/state/holding-bars.json"',
+            stage,
+        )
+        self.assertIn("--untracked-files=all", stage)
+        self.assertIn('" M state/public-snapshots.jsonl"', stage)
+        self.assertIn('" M state/holding-bars.json"', stage)
+        self.assertIn('"?? state/holding-bars.json"', stage)
 
     def test_adjustment_candidates_are_uploaded_before_public_build(self) -> None:
         detect = self._step("Detect raw/qfq adjustment candidates")

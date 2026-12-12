@@ -34,13 +34,16 @@ from .position_metrics import (
 )
 from .snapshot_store import PUBLIC_ROOT, SNAPSHOT_PATH, read_snapshots
 from .snapshot_history import append_snapshot
-from .snapshot_validation import validate_snapshot_history
+from .snapshot_validation import validate_holding_bars, validate_snapshot_history
 from .reference_plan import build_reference_plan
 from .public_contract import assert_public_contract
 
 
 STRATEGY_ROOT = PUBLIC_ROOT.parent / "Strategy4"
 BENCHMARK_PATH = STRATEGY_ROOT / "data" / "510300_daily.parquet"
+HOLDING_BARS_PATH = PUBLIC_ROOT / "state" / "holding-bars.json"
+HOLDING_WINDOW_DAYS = 60
+MA_WINDOW_DAYS = 20
 
 
 def _money(value: Any) -> float:
@@ -69,6 +72,91 @@ def _public_price(value: Any) -> float | None:
     if not math.isfinite(number) or number <= 0:
         return None
     return number
+
+
+def _optional_round(value: Any, digits: int) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return round(number, digits)
+
+
+def _empty_holding_bars(as_of: str) -> dict[str, Any]:
+    return {
+        "as_of": as_of,
+        "code": None,
+        "name": None,
+        "price_basis": "qfq",
+        "window_days": HOLDING_WINDOW_DAYS,
+        "bars": [],
+    }
+
+
+def _holding_bars_payload(
+    snapshot: dict[str, Any], ohlc: dict[str, Any]
+) -> dict[str, Any]:
+    """Build the last 60 qfq bars for the largest public position."""
+    import pandas as pd
+
+    as_of = str(snapshot["account"]["as_of"])
+    positions = snapshot.get("positions") or []
+    if not positions:
+        payload = _empty_holding_bars(as_of)
+        validate_holding_bars(payload, snapshot)
+        return payload
+
+    position = positions[0]
+    code = str(position.get("code") or "")
+    if not code:
+        raise RuntimeError("持仓标的缺少公开代码，无法生成 K 线")
+    panels: dict[str, Any] = {}
+    for field in ("open", "high", "low", "close", "volume"):
+        panel = ohlc.get(field)
+        if panel is None or code not in panel.columns:
+            raise RuntimeError(f"持仓标的 {code} 缺少前复权{field}行情")
+        series = pd.to_numeric(panel[code], errors="coerce")
+        series.index = pd.to_datetime(series.index, errors="raise")
+        panels[field] = series
+
+    # 先在完整 qfq 历史（截断至账户日）上滚动，再截取展示窗口。
+    frame = pd.DataFrame(panels).sort_index().loc[:as_of]
+    frame = frame.dropna(subset=["open", "high", "low", "close", "volume"])
+    if frame.empty or str(frame.index[-1].date()) != as_of:
+        raise RuntimeError(f"持仓标的 {code} 前复权行情未覆盖账户日期 {as_of}")
+    frame["ma20"] = frame["close"].rolling(
+        MA_WINDOW_DAYS, min_periods=MA_WINDOW_DAYS
+    ).mean()
+    frame["vol_ma20"] = frame["volume"].rolling(
+        MA_WINDOW_DAYS, min_periods=MA_WINDOW_DAYS
+    ).mean()
+
+    bars: list[dict[str, Any]] = []
+    for day, row in frame.tail(HOLDING_WINDOW_DAYS).iterrows():
+        bars.append(
+            {
+                "date": str(pd.Timestamp(day).date()),
+                "open": round(float(row["open"]), 6),
+                "high": round(float(row["high"]), 6),
+                "low": round(float(row["low"]), 6),
+                "close": round(float(row["close"]), 6),
+                "volume": round(float(row["volume"]), 2),
+                "ma20": _optional_round(row["ma20"], 6),
+                "vol_ma20": _optional_round(row["vol_ma20"], 2),
+            }
+        )
+    payload = {
+        "as_of": as_of,
+        "code": code,
+        "name": position.get("name") or None,
+        "price_basis": "qfq",
+        "window_days": HOLDING_WINDOW_DAYS,
+        "bars": bars,
+    }
+    validate_holding_bars(payload, snapshot)
+    return payload
 
 
 def _holding_reference(
@@ -350,7 +438,11 @@ def _run_forward_only(
     return guard_run, instruction
 
 
-def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
+def build_snapshot(
+    *,
+    launch_date: str = LAUNCH_DATE,
+    _holding_bars_out: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     launch_day = parse_launch_date(launch_date)
     if str(STRATEGY_ROOT) not in sys.path:
         sys.path.insert(0, str(STRATEGY_ROOT))
@@ -398,7 +490,10 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
     post_launch = close.index[close.index > pd.Timestamp(launch_day)]
     if post_launch.empty:
         if asof_day == launch_day:
-            return bootstrap_snapshot(launch_day, INITIAL_CASH)
+            snapshot = bootstrap_snapshot(launch_day, INITIAL_CASH)
+            if _holding_bars_out is not None:
+                _holding_bars_out.update(_empty_holding_bars(asof_day))
+            return snapshot
         raise RuntimeError("公开上线后没有可回放的 Strategy4 行情")
     forward_start = str(post_launch[0].date())
     guard_run, instruction = _run_forward_only(
@@ -501,7 +596,27 @@ def build_snapshot(*, launch_date: str = LAUNCH_DATE) -> dict[str, Any]:
     }
     assert_public_contract(snapshot, context="公开快照")
     validate_forward_only_snapshot(snapshot, launch_day)
+    if _holding_bars_out is not None:
+        _holding_bars_out.update(_holding_bars_payload(snapshot, ohlc))
     return snapshot
+
+
+def _write_holding_bars(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    try:
+        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(
+                payload,
+                handle,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            handle.write("\n")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def write_snapshot(
@@ -509,22 +624,30 @@ def write_snapshot(
     *,
     launch_date: str = LAUNCH_DATE,
     history_path: Path | None = None,
+    holding_bars_path: Path | None = None,
 ) -> Path:
     launch_day = parse_launch_date(launch_date)
     target = path or SNAPSHOT_PATH
+    holding_target = holding_bars_path or (
+        HOLDING_BARS_PATH if path is None else target.parent / "holding-bars.json"
+    )
     if history_path is not None and not history_path.is_file():
         raise FileNotFoundError("已发布历史快照不存在，拒绝退回启动快照")
     # CI 工作区每天重建，必须先读取展示仓库的历史，而不是生产仓库的启动副本。
     existing = read_snapshots(history_path if history_path is not None else target)
     if history_path is not None or existing:
         validate_snapshot_history(existing, launch_date=launch_day)
-    snapshot = build_snapshot(launch_date=launch_day)
+    holding_bars: dict[str, Any] = {}
+    snapshot = build_snapshot(
+        launch_date=launch_day, _holding_bars_out=holding_bars
+    )
     if existing and snapshot["account"]["as_of"] == existing[-1]["account"]["as_of"]:
         plan = snapshot.get("next_instruction")
         published_plan = existing[-1].get("next_instruction")
         if isinstance(plan, dict) and isinstance(published_plan, dict) and "next_primary_review_date" not in published_plan:
             plan.pop("next_primary_review_date", None)
     rows = append_snapshot(existing, snapshot, launch_date=launch_day)
+    _write_holding_bars(holding_target, holding_bars)
     if rows == existing and (history_path is None or history_path.resolve() == target.resolve()):
         return target
     target.parent.mkdir(parents=True, exist_ok=True)

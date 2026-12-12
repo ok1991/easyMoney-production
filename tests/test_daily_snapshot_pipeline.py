@@ -21,6 +21,7 @@ import run as daily_runner
 from config import load_config, universe_codes
 from public_ledger.launch import bootstrap_snapshot
 from public_ledger.snapshot_store import read_snapshots
+from public_ledger.snapshot_validation import validate_holding_bars
 from public_ledger.strategy_snapshot import write_snapshot
 
 
@@ -80,12 +81,19 @@ class DailySnapshotPipelineTest(unittest.TestCase):
             history = root / "published.jsonl"
             history.write_text(json.dumps(bootstrap_snapshot()) + "\n", encoding="utf-8")
             output = root / "production.jsonl"
+            holding_bars_path = root / "holding-bars.json"
             for day in ("2026-10-27", "2026-10-28", "2026-11-03"):
                 before = read_snapshots(history)
                 ohlc = {field: panel.loc[:day] for field, panel in panels.items()}
                 with patch("strategy.load_ohlc", return_value=ohlc), patch("public_ledger.strategy_snapshot.BENCHMARK_PATH", benchmark):
                     write_snapshot(output, history_path=history)
                 rows = read_snapshots(output)
+                holding_bars = json.loads(
+                    holding_bars_path.read_text(encoding="utf-8")
+                )
+                validate_holding_bars(holding_bars, rows[-1])
+                self.assertEqual(holding_bars["as_of"], day)
+                self.assertEqual(holding_bars["code"], rows[-1]["positions"][0]["code"])
                 self.assertEqual(rows[:-1], before)
                 self.assertEqual(rows[-1]["account"]["as_of"], day)
                 self.assertTrue(rows[-1]["fills"])

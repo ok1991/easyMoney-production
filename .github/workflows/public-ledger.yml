@@ -92,15 +92,23 @@ jobs:
         if: steps.gate.outputs.publish == 'true'
         run: |
           python - <<'PY'
+          import json
           from pathlib import Path
 
           from public_ledger.snapshot_store import read_snapshots
-          from public_ledger.snapshot_validation import validate_snapshot_history
+          from public_ledger.snapshot_validation import (
+              validate_holding_bars,
+              validate_snapshot_history,
+          )
 
           path = Path("public-ledger/state/public-snapshots.jsonl")
           rows = read_snapshots(path)
           validate_snapshot_history(rows)
+          holding_path = Path("public-ledger/state/holding-bars.json")
+          holding = json.loads(holding_path.read_text(encoding="utf-8"))
+          validate_holding_bars(holding, rows[-1])
           print(f"validated {len(rows)} public snapshot rows")
+          print(f"validated holding bars for {holding['as_of']}")
           PY
 
       - name: Stage and validate public snapshot
@@ -110,15 +118,24 @@ jobs:
           set -euo pipefail
           cp "$GITHUB_WORKSPACE/public-ledger/state/public-snapshots.jsonl" \
             state/public-snapshots.jsonl
+          cp "$GITHUB_WORKSPACE/public-ledger/state/holding-bars.json" \
+            state/holding-bars.json
           python scripts/build_public_site.py
           python -m unittest discover -s tests -v
           node --check static/app.js
           node --test tests/test_reference_ui.js
-          changed="$(git status --porcelain --untracked-files=no)"
-          if [ -n "$changed" ] && [ "$changed" != " M state/public-snapshots.jsonl" ]; then
-            echo "发布仓库出现非公开快照改动：" >&2
-            printf '%s\n' "$changed" >&2
-            exit 1
+          changed="$(git status --porcelain --untracked-files=all)"
+          if [ -n "$changed" ]; then
+            while IFS= read -r line; do
+              case "$line" in
+                " M state/public-snapshots.jsonl"|" M state/holding-bars.json"|"?? state/holding-bars.json") ;;
+                *)
+                  echo "发布仓库出现非公开快照改动：" >&2
+                  printf '%s\n' "$line" >&2
+                  exit 1
+                  ;;
+              esac
+            done <<< "$changed"
           fi
 
       - name: Publish public snapshot only
@@ -126,17 +143,22 @@ jobs:
         working-directory: deploy/easyMoney
         run: |
           set -euo pipefail
-          git add -- state/public-snapshots.jsonl
+          git add -- state/public-snapshots.jsonl state/holding-bars.json
           if git diff --cached --quiet; then
             echo "公开快照无变化，跳过提交。"
             exit 0
           fi
           published="$(git diff --cached --name-only)"
-          if [ "$published" != "state/public-snapshots.jsonl" ]; then
-            echo "提交范围超出公开快照：" >&2
-            printf '%s\n' "$published" >&2
-            exit 1
-          fi
+          while IFS= read -r path; do
+            case "$path" in
+              state/public-snapshots.jsonl|state/holding-bars.json) ;;
+              *)
+                echo "提交范围超出公开快照：" >&2
+                printf '%s\n' "$path" >&2
+                exit 1
+                ;;
+            esac
+          done <<< "$published"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "update public ledger snapshot"
